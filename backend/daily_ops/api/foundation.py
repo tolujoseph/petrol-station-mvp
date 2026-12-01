@@ -26,9 +26,12 @@ def station_for(user, write=False):
 
 def protect_results(station, day):
     # Conservative until dependencies and recalculation are implemented.
-    if DailyEntry.objects.filter(station=station, status=DailyEntry.Status.SUBMITTED,
-                                 entry_date__gte=day, result__isnull=False).exists():
-        raise ValidationError({'effective_from': 'Existing submitted results may be affected; historical recalculation is not available.'})
+    from ..models import StageRevision
+    legacy_affected = DailyEntry.objects.filter(station=station, status=DailyEntry.Status.SUBMITTED,
+                                                entry_date__gte=day, result__isnull=False).exists()
+    stages_affected = StageRevision.objects.filter(day__station=station, day__trading_date__gte=day, status='submitted', calculation_status='available').exists()
+    if legacy_affected or stages_affected:
+        raise ValidationError({'effective_from': 'Existing submitted results or stages may be affected; historical recalculation is not available.'})
 
 
 def check_model(obj):
@@ -128,6 +131,10 @@ class EquipmentView(APIView):
                     raise ValidationError({'identifier': 'Assigned identifiers cannot be changed.'})
                 elif 'identifier' in data and not data['identifier']:
                     raise ValidationError({'identifier': 'Supply a non-empty identifier.'})
+            from ..models import StageRevision
+            equipment_day = timezone.localdate(timezone=ZoneInfo('Africa/Lagos'))
+            if StageRevision.objects.filter(day__station=station, day__trading_date__gte=equipment_day, status='submitted').exists():
+                raise ValidationError({'detail': 'Equipment changes affecting submitted stages require historical review.'})
             if obj is None and duplicate.exists():
                 raise ValidationError({'label': 'This identifier is already in use.'})
             if obj and 'label' in data and data['label'] != obj.label:
@@ -173,6 +180,8 @@ class EquipmentView(APIView):
                     PumpTankMapping.objects.create(pump=obj, tank=mapping_tank, effective_from=today, recorded_by=request.user, reason=mapping_reason, supersedes=previous)
             except IntegrityError:
                 raise ValidationError({'detail': 'A conflicting equipment configuration already exists.'})
+            from ..services.stages import capture_equipment_snapshot
+            capture_equipment_snapshot(station, request.user, equipment_day)
             return Response(serializer_class(obj).data, status=status.HTTP_200_OK if pk else status.HTTP_201_CREATED)
 
 
@@ -231,6 +240,11 @@ class OpeningView(APIView):
             obj = VerifiedOpening(**data, verified_by=request.user)
             check_model(obj)
             obj.save()
+            # Preserve previously submitted readings and flag any inherited
+            # openings that may now require historical review.
+            from ..models import StageRevision
+            StageRevision.objects.filter(day__station=station, day__trading_date__gte=data['trading_date'], stage='operational', status='submitted').update(
+                calculation_status='unavailable', calculation_reason=f'Invalidated by verified opening {obj.pk}; historical review is required.')
         return Response(OpeningInput(obj).data, status=201)
 
 

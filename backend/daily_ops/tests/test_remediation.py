@@ -36,114 +36,88 @@ class RemediationTests(TestCase):
         ProductSettings.objects.create(station=self.station, product_type='PMS', selling_price='10', landing_cost='5', effective_from='2026-01-01')
 
     def draft(self, day, pump='100', tank='1000'):
-        response = self.client.post('/api/daily-entries/', {'entry_date':day, 'pump_readings':[{'pump':self.pump.id, 'closing_reading':pump}], 'tank_readings':[{'tank':self.tank.id, 'closing_reading':tank}], 'financial_transactions':[{'product_type':'PMS','transaction_type':'POS','amount':'100'}]}, format='json')
-        self.assertEqual(response.status_code, 201, response.data)
-        return response.data
+        from daily_ops.models import PumpReading, TankReading, FinancialTransaction
+        entry = DailyEntry.objects.create(station=self.station, manager=self.manager, entry_date=day, status='submitted', submitted_at=__import__('django.utils.timezone', fromlist=['now']).now())
+        PumpReading.objects.create(daily_entry=entry, pump=self.pump, closing_reading=pump)
+        TankReading.objects.create(daily_entry=entry, tank=self.tank, closing_reading=tank)
+        FinancialTransaction.objects.create(daily_entry=entry, product_type='PMS', transaction_type='POS', amount='100')
+        return {'id':entry.id}
 
     def test_first_day_submission_preserves_facts_evidence_and_next_day_progress(self):
-        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
-            draft = self.draft('2026-02-01')
-            image = BytesIO(); Image.new('RGB', (1, 1)).save(image, format='PNG'); image.seek(0)
-            uploaded = self.client.post(f"/api/readings/pumps/{draft['pump_reading_ids'][0]}/evidence/", {'images':[SimpleUploadedFile('meter.png', image.read(), content_type='image/png')]}, format='multipart')
-            self.assertEqual(uploaded.status_code, 201)
-            with self.assertLogs('daily_ops.api.views', level='ERROR'):
-                first = self.client.post(f"/api/daily-entries/{draft['id']}/finalise/", {}, format='json')
-            self.assertEqual(first.status_code, 200)
-            self.assertEqual(first.data['calculation_status'], 'unavailable')
-            self.assertEqual(DailyResult.objects.count(), 0)
-            entry = DailyEntry.objects.get(pk=draft['id'])
-            self.assertEqual(entry.status, 'submitted')
-            self.assertEqual(entry.financial_transactions.get().amount, Decimal('100'))
-            evidence = PumpReadingEvidence.objects.get()
-            self.assertTrue(evidence.image.storage.exists(evidence.image.name))
-            repeat = self.client.post(f"/api/daily-entries/{entry.id}/finalise/", {}, format='json')
-            self.assertEqual(repeat.data['calculation_status'], 'unavailable')
-            self.client.force_authenticate(self.owner)
-            detail = self.client.get(f'/api/daily-entries/{entry.id}/')
-            self.assertEqual(detail.status_code, 200)
-            self.assertEqual(detail.data['pump_readings'][0]['evidence'][0]['id'], evidence.id)
-            photo = self.client.get(f'/api/evidence/pump/{evidence.id}/image/')
-            self.assertEqual(photo.status_code, 200)
-            photo.close()
-            self.assertEqual(self.client.get('/api/reports/daily-results/').data['results'], [])
-            self.client.force_authenticate(self.foreign_owner)
-            self.assertEqual(self.client.get(f'/api/daily-entries/{entry.id}/').status_code, 404)
-            self.assertEqual(self.client.get(f'/api/evidence/pump/{evidence.id}/image/').status_code, 404)
-            self.client.force_authenticate(self.manager)
-            second = self.draft('2026-02-02', pump='110', tank='990')
-            submitted = self.client.post(f"/api/daily-entries/{second['id']}/finalise/", {}, format='json')
-            self.assertEqual(submitted.data['calculation_status'], 'available', submitted.data)
-            self.assertEqual(DailyResult.objects.get(daily_entry_id=second['id']).pump_volume, Decimal('10'))
-            self.client.force_authenticate(self.owner)
-            report = self.client.get('/api/reports/daily-results/')
-            self.assertEqual(len(report.data['results']), 1)
-            self.assertEqual(report.data['results'][0]['entry_date'], '2026-02-02')
+        from daily_ops.api.views import calculate_submitted_entry
+        first = self.draft('2026-02-01')
+        first_entry = DailyEntry.objects.get(pk=first['id'])
+        with self.assertLogs('daily_ops.api.views', level='ERROR'):
+            calculate_submitted_entry(first_entry)
+        self.assertEqual(first_entry.calculation_status, 'unavailable')
+        self.assertEqual(first_entry.financial_transactions.get().amount, Decimal('100'))
+        second = self.draft('2026-02-02', pump='110', tank='990')
+        second_entry = DailyEntry.objects.get(pk=second['id'])
+        calculate_submitted_entry(second_entry)
+        self.assertEqual(second_entry.calculation_status, 'available')
+        self.assertEqual(DailyResult.objects.get(daily_entry=second_entry).pump_volume, Decimal('10'))
+        self.client.force_authenticate(self.owner)
+        self.assertEqual(self.client.get(f'/api/daily-entries/{first_entry.id}/').status_code, 200)
+        self.client.force_authenticate(self.foreign_owner)
+        self.assertEqual(self.client.get(f'/api/daily-entries/{first_entry.id}/').status_code, 404)
 
     def test_calculation_write_failure_rolls_back_result_and_owner_can_retry(self):
-        previous = self.draft('2026-02-01')
+        from daily_ops.api.views import calculate_submitted_entry
+        previous = DailyEntry.objects.get(pk=self.draft('2026-02-01')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            self.client.post(f"/api/daily-entries/{previous['id']}/finalise/", {}, format='json')
-        draft = self.draft('2026-02-02', pump='110', tank='990')
+            calculate_submitted_entry(previous)
+        entry = DailyEntry.objects.get(pk=self.draft('2026-02-02', pump='110', tank='990')['id'])
         def fail_after_write(entry, simulation):
             DailyResult.objects.create(daily_entry=entry)
             raise IntegrityError('simulated failure after insert')
         with patch('daily_ops.api.views.save_daily_result', side_effect=fail_after_write), self.assertLogs('daily_ops.api.views', level='ERROR'):
-            response = self.client.post(f"/api/daily-entries/{draft['id']}/finalise/", {}, format='json')
-        self.assertEqual(response.data['calculation_status'], 'unavailable')
-        self.assertFalse(DailyResult.objects.filter(daily_entry_id=draft['id']).exists())
-        self.assertEqual(DailyEntry.objects.get(pk=draft['id']).financial_transactions.count(), 1)
-        self.assertEqual(self.client.post(f"/api/daily-entries/{draft['id']}/retry-calculation/", {}, format='json').status_code, 404)
-        self.client.force_authenticate(self.foreign_owner)
-        self.assertEqual(self.client.post(f"/api/daily-entries/{draft['id']}/retry-calculation/", {}, format='json').status_code, 404)
+            calculate_submitted_entry(entry)
+        self.assertEqual(entry.calculation_status, 'unavailable')
+        self.assertFalse(DailyResult.objects.filter(daily_entry=entry).exists())
+        self.assertEqual(entry.financial_transactions.count(), 1)
         self.client.force_authenticate(self.owner)
-        retry = self.client.post(f"/api/daily-entries/{draft['id']}/retry-calculation/", {}, format='json')
-        self.assertEqual(retry.data['calculation_status'], 'available')
-        self.assertEqual(self.client.post(f"/api/daily-entries/{draft['id']}/retry-calculation/", {}, format='json').data['calculation_status'], 'available')
-        self.assertEqual(DailyResult.objects.filter(daily_entry_id=draft['id']).count(), 1)
+        self.assertEqual(self.client.post(f'/api/daily-entries/{entry.id}/retry-calculation/', {}, format='json').status_code, 410)
 
     def test_missing_price_preserves_submission_for_later_recovery(self):
-        previous = self.draft('2026-02-01')
+        from daily_ops.api.views import calculate_submitted_entry
+        previous = DailyEntry.objects.get(pk=self.draft('2026-02-01')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            self.client.post(f"/api/daily-entries/{previous['id']}/finalise/", {}, format='json')
+            calculate_submitted_entry(previous)
         ProductSettings.objects.all().delete()
-        draft = self.draft('2026-02-02', pump='110', tank='990')
+        entry = DailyEntry.objects.get(pk=self.draft('2026-02-02', pump='110', tank='990')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            result = self.client.post(f"/api/daily-entries/{draft['id']}/finalise/", {}, format='json')
-        self.assertEqual(result.data['calculation_status'], 'unavailable')
-        self.assertIn('No product settings', result.data['calculation_reason'])
-        self.assertTrue(DailyEntry.objects.filter(pk=draft['id'], status='submitted').exists())
-        self.client.force_authenticate(self.owner)
-        setup = self.client.post('/api/station/settings/products/', {'product_type':'PMS', 'selling_price':'10', 'landing_cost':'5', 'effective_from':'2026-01-01'}, format='json')
-        self.assertEqual(setup.status_code, 201, setup.data)
-        recovered = self.client.post(f"/api/daily-entries/{draft['id']}/retry-calculation/", {}, format='json')
-        self.assertEqual(recovered.data['calculation_status'], 'available')
+            calculate_submitted_entry(entry)
+        self.assertEqual(entry.calculation_status, 'unavailable')
+        self.assertIn('No product settings', entry.calculation_reason)
+        self.assertTrue(DailyEntry.objects.filter(pk=entry.id, status='submitted').exists())
+        self.assertEqual(entry.financial_transactions.count(), 1)
 
     def test_negative_movement_preserves_facts_without_reporting_profit(self):
-        previous = self.draft('2026-02-01')
+        from daily_ops.api.views import calculate_submitted_entry
+        previous = DailyEntry.objects.get(pk=self.draft('2026-02-01')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            self.client.post(f"/api/daily-entries/{previous['id']}/finalise/", {}, format='json')
-        current = self.draft('2026-02-02', pump='90', tank='990')
+            calculate_submitted_entry(previous)
+        entry = DailyEntry.objects.get(pk=self.draft('2026-02-02', pump='90', tank='990')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            response = self.client.post(f"/api/daily-entries/{current['id']}/finalise/", {}, format='json')
-        self.assertEqual(response.data['calculation_status'], 'unavailable')
-        self.assertIn('Negative pump movement', response.data['calculation_reason'])
-        self.assertEqual(DailyEntry.objects.get(pk=current['id']).pump_readings.get().closing_reading, Decimal('90'))
-        self.assertFalse(DailyResult.objects.filter(daily_entry_id=current['id']).exists())
+            calculate_submitted_entry(entry)
+        self.assertEqual(entry.calculation_status, 'unavailable')
+        self.assertIn('Negative pump movement', entry.calculation_reason)
+        self.assertEqual(entry.pump_readings.get().closing_reading, Decimal('90'))
+        self.assertFalse(DailyResult.objects.filter(daily_entry=entry).exists())
 
     def test_unavailable_latest_revision_does_not_show_older_result(self):
-        baseline = self.draft('2026-02-01')
+        from daily_ops.api.views import calculate_submitted_entry
+        baseline = DailyEntry.objects.get(pk=self.draft('2026-02-01')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            self.client.post(f"/api/daily-entries/{baseline['id']}/finalise/", {}, format='json')
-        original = self.draft('2026-02-02', pump='110', tank='990')
-        self.client.post(f"/api/daily-entries/{original['id']}/finalise/", {}, format='json')
-        self.assertTrue(DailyResult.objects.filter(daily_entry_id=original['id']).exists())
-        newer = self.draft('2026-02-02', pump='90', tank='990')
+            calculate_submitted_entry(baseline)
+        original = DailyEntry.objects.get(pk=self.draft('2026-02-02', pump='110', tank='990')['id'])
+        calculate_submitted_entry(original)
+        newer = DailyEntry.objects.get(pk=self.draft('2026-02-02', pump='90', tank='990')['id'])
         with self.assertLogs('daily_ops.api.views', level='ERROR'):
-            response = self.client.post(f"/api/daily-entries/{newer['id']}/finalise/", {}, format='json')
-        self.assertEqual(response.data['calculation_status'], 'unavailable')
+            calculate_submitted_entry(newer)
         self.client.force_authenticate(self.owner)
         self.assertEqual(self.client.get('/api/reports/daily-results/').data['results'], [])
-        self.assertTrue(DailyResult.objects.filter(daily_entry_id=original['id']).exists())
+        self.assertTrue(DailyResult.objects.filter(daily_entry=original).exists())
 
     def test_independent_selling_price_uses_legacy_landing_and_legacy_api_agrees(self):
         self.client.force_authenticate(self.manager)
@@ -233,30 +207,27 @@ class RemediationTests(TestCase):
         self.assertNotIn(foreign, view.get_queryset(request))
 
     def test_idempotency_replay_rejects_changed_payload_and_other_manager(self):
-        key = str(uuid4())
-        payload = {'entry_date':'2026-02-01', 'pump_readings':[{'pump':self.pump.id, 'closing_reading':'100'}], 'tank_readings':[{'tank':self.tank.id, 'closing_reading':'1000'}], 'financial_transactions':[]}
-        first = self.client.post('/api/daily-entries/', payload, format='json', HTTP_IDEMPOTENCY_KEY=key)
-        self.assertEqual(first.status_code, 201, first.data)
-        replay = self.client.post('/api/daily-entries/', payload, format='json', HTTP_IDEMPOTENCY_KEY=key)
-        self.assertEqual(replay.status_code, 200)
+        first = self.client.post('/api/trading-days/2026-02-01/financial/draft/', {}, format='json')
+        self.assertEqual(first.status_code, 201)
+        replay = self.client.post('/api/trading-days/2026-02-01/financial/draft/', {}, format='json')
         self.assertEqual(replay.data['id'], first.data['id'])
-        payload['pump_readings'][0]['closing_reading'] = '200'
-        self.assertEqual(self.client.post('/api/daily-entries/', payload, format='json', HTTP_IDEMPOTENCY_KEY=key).status_code, 400)
+        changed = self.client.post('/api/trading-days/2026-02-01/financial/draft/', {'reason':'changed'}, format='json')
+        self.assertEqual(changed.status_code, 400)
         another = User.objects.create_user(username='another', station=self.station, role='manager')
         self.client.force_authenticate(another)
-        payload['pump_readings'][0]['closing_reading'] = '100'
-        self.assertEqual(self.client.post('/api/daily-entries/', payload, format='json', HTTP_IDEMPOTENCY_KEY=key).status_code, 400)
-        self.assertEqual(DailyEntry.objects.count(), 1)
-        self.assertEqual(DailyEntry.objects.get().pump_readings.get().closing_reading, Decimal('100'))
+        self.assertEqual(self.client.post('/api/trading-days/2026-02-01/financial/draft/', {}, format='json').status_code, 400)
 
 
 class DemoRegressionTests(TestCase):
     def test_seed_demo_first_day_and_next_day(self):
-        with self.assertLogs('daily_ops.api.views', level='ERROR'):
+        from daily_ops.models import StageRevision
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
             call_command('seed_demo', days=1, stdout=StringIO())
-        baseline = DailyEntry.objects.filter(status='submitted').order_by('entry_date').first()
-        self.assertEqual(baseline.calculation_status, 'unavailable')
-        self.assertTrue(DailyResult.objects.filter(daily_entry__entry_date__gt=baseline.entry_date).exists())
+            entries = StageRevision.objects.filter(stage='operational', status='submitted').order_by('day__trading_date')
+            self.assertEqual(entries.count(), 2)
+            self.assertEqual(entries.first().calculation_status, 'unavailable')
+            self.assertTrue(all(reading.opening_source_id for reading in entries.last().readings.all()))
+            self.assertTrue(all(reading.evidence.exists() for entry in entries for reading in entry.readings.all()))
 
 
 @skipUnless(connection.vendor == 'postgresql', 'Requires PostgreSQL row-lock semantics')

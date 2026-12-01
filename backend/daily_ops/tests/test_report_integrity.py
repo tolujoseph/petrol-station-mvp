@@ -28,21 +28,34 @@ class ReportIntegrityTests(TestCase):
         self.client.force_authenticate(self.manager)
 
     def create_draft(self, day, pump, tank):
-        response = self.client.post('/api/daily-entries/', {
-            'entry_date':day, 'pump_readings':[{'pump':self.pump.id, 'closing_reading':pump}],
-            'tank_readings':[{'tank':self.tank.id, 'closing_reading':tank}], 'financial_transactions':[]}, format='json')
-        self.assertEqual(response.status_code, 201, response.data)
-        return response.data['id']
+        from daily_ops.models import PumpReading, TankReading
+        entry = DailyEntry.objects.create(station=self.station, manager=self.manager, entry_date=day, status='draft')
+        PumpReading.objects.create(daily_entry=entry, pump=self.pump, closing_reading=pump)
+        TankReading.objects.create(daily_entry=entry, tank=self.tank, closing_reading=tank)
+        return entry.id
 
     def submit(self, day, pump, tank, unavailable=False):
+        from daily_ops.api.views import calculate_submitted_entry
         entry_id = self.create_draft(day, pump, tank)
+        entry = DailyEntry.objects.get(pk=entry_id)
+        entry.status = 'submitted'
+        entry.submitted_at = timezone.now()
+        entry.save(update_fields=['status','submitted_at'])
         if unavailable:
             with self.assertLogs('daily_ops.api.views', level='ERROR'):
-                response = self.client.post(f'/api/daily-entries/{entry_id}/finalise/', {}, format='json')
+                calculate_submitted_entry(entry)
         else:
-            response = self.client.post(f'/api/daily-entries/{entry_id}/finalise/', {}, format='json')
+            calculate_submitted_entry(entry)
+        invalidate_downstream_results(entry)
+        return entry_id, {'status':entry.status, 'calculation_status':entry.calculation_status}
+
+    def stage_correction(self, legacy):
+        response = self.client.post('/api/trading-days/2026-02-01/financial/draft/', {'legacy_entry':legacy, 'reason':'Correct historical figures'}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        draft = response.data
+        response = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'100'}, {'classification':'actual_remaining_cash','amount':'90'}]}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        return entry_id, response.data
+        return response.data
 
     def baseline_and_two_results(self):
         first, _ = self.submit('2026-02-01', '100', '1000', unavailable=True)
@@ -89,13 +102,16 @@ class ReportIntegrityTests(TestCase):
         other = DailyEntry.objects.create(station=self.other, manager=self.other_manager, entry_date='2026-02-02', status='submitted', submitted_at=timezone.now(), calculation_status='available')
         other_result = DailyResult.objects.create(daily_entry=other, pump_volume='55')
         old_results = list(DailyResult.objects.filter(daily_entry_id__in=[second,third]).values_list('id','pump_volume'))
-        correction, data = self.submit('2026-02-01', '105', '1000', unavailable=True)
+        draft = self.stage_correction(first)
+        data = self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json').data
+        correction = data['id']
         self.assertEqual(data['status'], 'submitted')
         self.assertTrue(DailyEntry.objects.filter(pk=first, status='submitted').exists())
-        self.assertTrue(DailyEntry.objects.filter(pk=correction, status='submitted').exists())
+        from daily_ops.models import StageRevision
+        self.assertTrue(StageRevision.objects.filter(pk=correction, status='submitted').exists())
         for entry in DailyEntry.objects.filter(pk__in=[second, third]):
             self.assertEqual(entry.calculation_status, 'unavailable')
-            self.assertIn(f'entry {correction}', entry.calculation_reason)
+            self.assertIn(f'revision {correction}', entry.calculation_reason)
         self.assertEqual(list(DailyResult.objects.filter(daily_entry_id__in=[second,third]).values_list('id','pump_volume')), old_results)
         other.refresh_from_db()
         self.assertEqual(other.calculation_status, 'available')
@@ -104,7 +120,7 @@ class ReportIntegrityTests(TestCase):
         detail = self.client.get(f'/api/daily-entries/{second}/').data
         self.assertFalse(detail['calculation_record']['is_current'])
         self.assertEqual(detail['calculation_record']['values']['pump_volume'], '10.00')
-        self.assertIn(f'entry {correction}', detail['calculation_record']['calculation_reason'])
+        self.assertIn(f'revision {correction}', detail['calculation_record']['calculation_reason'])
         response = self.client.get('/api/reports/daily-results/', {'start_date':'2026-02-01','end_date':'2026-02-03','group_by':'day'})
         self.assertEqual(response.data['completeness']['unavailable_calculation_days'], 3)
         self.assertEqual(response.data['completeness']['available_calculation_days'], 0)
@@ -113,15 +129,17 @@ class ReportIntegrityTests(TestCase):
         self.assertEqual(self.client.get('/api/reports/daily-results/').data['results'][0]['pump_volume'], '55.00')
 
     def test_invalidation_failure_rolls_back_submission_and_prior_result_changes(self):
-        _, second, third = self.baseline_and_two_results()
-        correction = self.create_draft('2026-02-01','105','1000')
-        def fail_after_updates(entry):
-            invalidate_downstream_results(entry)
+        from daily_ops.models import StageRevision
+        from daily_ops.services.stages import invalidate_after_revision
+        first, second, third = self.baseline_and_two_results()
+        draft = self.stage_correction(first)
+        def fail_after_updates(revision):
+            invalidate_after_revision(revision)
             raise RuntimeError('simulated failure after invalidation')
-        with patch('daily_ops.api.views.invalidate_downstream_results', side_effect=fail_after_updates), self.assertLogs('daily_ops.api.views', level='ERROR'):
+        with patch('daily_ops.api.stages.invalidate_after_revision', side_effect=fail_after_updates):
             with self.assertRaises(RuntimeError):
-                self.client.post(f'/api/daily-entries/{correction}/finalise/', {}, format='json')
-        self.assertEqual(DailyEntry.objects.get(pk=correction).status, 'draft')
+                self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json')
+        self.assertEqual(StageRevision.objects.get(pk=draft['id']).status, 'draft')
         self.assertEqual(set(DailyEntry.objects.filter(pk__in=[second,third]).values_list('calculation_status', flat=True)), {'available'})
         self.assertEqual(DailyResult.objects.filter(daily_entry_id__in=[second,third]).count(), 2)
 
@@ -131,7 +149,8 @@ class ExistingStaleMigrationTests(TransactionTestCase):
     target = [('daily_ops','0022_invalidate_existing_stale_results')]
 
     def tearDown(self):
-        MigrationExecutor(connection).migrate(self.target)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
         super().tearDown()
 
     def test_preexisting_historical_correction_invalidates_saved_downstream_result(self):

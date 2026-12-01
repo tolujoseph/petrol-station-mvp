@@ -450,3 +450,5 @@ class DailyResult(models.Model):
 
     def __str__(self):
         return f"Result for entry {self.daily_entry_id}"
+
+from .stage_models import TradingDay, StageRevision, StageReading, StageEvidence, StageDelivery, StageMovement, StageFinancialFact, EquipmentSnapshot, HistoricalEquipmentResolution, DraftHandover

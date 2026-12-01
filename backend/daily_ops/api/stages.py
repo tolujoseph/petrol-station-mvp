@@ -1,0 +1,528 @@
+"""Two-stage daily collection API. All mutating operations take a station lock."""
+import hashlib
+import logging
+import uuid
+from datetime import timedelta
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import F
+from django.http import FileResponse, Http404
+from django.utils import timezone
+from rest_framework import serializers
+from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
+                      StageFinancialFact, StageMovement, StageReading, StageRevision, Tank, TradingDay, User)
+from ..services.stage_deadlines import is_late, submission_deadline
+from ..services.stages import official_revisions, opening_for, invalidate_after_revision, capture_equipment_snapshot
+from .foundation import query_date, station_for
+
+logger = logging.getLogger(__name__)
+
+
+def process_submitted_stage(revision):
+    """Reserved for downstream work; reconciliation is not implemented."""
+    return None
+
+
+class ReadingInput(serializers.Serializer):
+    nozzle = serializers.IntegerField(required=False, min_value=1)
+    tank = serializers.IntegerField(required=False, min_value=1)
+    closing = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+
+    def validate(self, attrs):
+        if ('nozzle' in attrs) == ('tank' in attrs):
+            raise serializers.ValidationError('Supply exactly one nozzle or tank.')
+        return attrs
+
+
+class DeliveryInput(serializers.Serializer):
+    id = serializers.IntegerField(required=False, min_value=1)
+    tank = serializers.IntegerField(min_value=1)
+    delivery_date = serializers.DateField()
+    purchased = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+    received = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+    supplier = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    reference = serializers.CharField(required=False, allow_blank=True, max_length=255)
+
+
+class MovementInput(serializers.Serializer):
+    tank = serializers.IntegerField(min_value=1)
+    kind = serializers.ChoiceField(choices=['return', 'calibration', 'vehicle', 'generator', 'other'])
+    quantity = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+    through_nozzle = serializers.BooleanField()
+    description = serializers.CharField(required=False, allow_blank=True)
+
+
+class FinancialInput(serializers.Serializer):
+    id = serializers.IntegerField(required=False, min_value=1)
+    classification = serializers.ChoiceField(choices=['gross_cash_sales', 'actual_remaining_cash', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'internal_transfer', 'deposit', 'repayment', 'imprest', 'owner_drawing', 'other'])
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+    product_type = serializers.ChoiceField(choices=['PMS', 'AGO', ''], required=False, allow_blank=True)
+    fact_date = serializers.DateField(required=False, allow_null=True)
+    description = serializers.CharField(required=False, allow_blank=True)
+    reference = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    recipient = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    payment_method = serializers.CharField(required=False, allow_blank=True, max_length=40)
+
+
+class DraftInput(serializers.Serializer):
+    expected_version = serializers.IntegerField(min_value=1)
+    notes = serializers.CharField(required=False, allow_blank=True)
+    readings = ReadingInput(many=True, required=False)
+    deliveries = DeliveryInput(many=True, required=False)
+    movements = MovementInput(many=True, required=False)
+    financial_facts = FinancialInput(many=True, required=False)
+
+
+def current(day, stage):
+    return day.revisions.filter(stage=stage, status='submitted').order_by('-submitted_at', '-id').first()
+
+
+def authorized_revision(request, pk):
+    station = station_for(request.user)
+    row = StageRevision.objects.select_related('day').filter(pk=pk, day__station=station).first()
+    if not row:
+        raise Http404
+    return row
+
+
+def detail(rev):
+    readings = []
+    for row in rev.readings.all().order_by('id'):
+        readings.append({'id': row.id, 'nozzle': row.nozzle_id, 'tank': row.tank_id,
+                         'closing': str(row.closing), 'opening': str(row.opening) if row.opening is not None else None,
+                         'opening_source': row.opening_source_id, 'legacy_tank_reading': row.legacy_tank_reading_id, 'verified_opening': row.verified_opening_id,
+                         'opening_gap': row.opening_gap, 'opening_is_current': (False if rev.calculation_reason.startswith('Invalidated by') else (True if row.opening is not None else None)), 'mapping': row.mapping_id,
+                         'evidence': list(row.evidence.values_list('id', flat=True))})
+    def fields(qs, names):
+        return [{name: (str(getattr(item, name)) if name in ('purchased', 'received', 'quantity', 'amount') else getattr(item, name)) for name in names} for item in qs.all().order_by('id')]
+    return {'id': rev.id, 'day': rev.day_id, 'trading_date': rev.day.trading_date, 'stage': rev.stage,
+            'status': rev.status, 'version': rev.version, 'created_by': rev.created_by_id,
+            'created_at': rev.created_at, 'submitted_by': rev.submitted_by_id, 'submitted_at': rev.submitted_at,
+            'deadline': submission_deadline(rev.day.trading_date),
+            'late': is_late(rev.day.trading_date, rev.submitted_at) if rev.submitted_at else None,
+            'previous_revision': rev.previous_revision_id, 'legacy_entry': rev.legacy_entry_id, 'legacy_lineage_unresolved': bool(not rev.legacy_entry_id and DailyEntry.objects.filter(station=rev.day.station, entry_date=rev.day.trading_date, status='submitted').exists()), 'draft_owner': rev.draft_owner_id or rev.created_by_id, 'correction_reason': rev.correction_reason,
+            'equipment_resolution': rev.equipment_resolution_id,
+            'handovers': list(rev.handovers.values('id', 'from_user_id', 'to_user_id', 'actor_id', 'reason', 'recorded_at', 'request_key')),
+            'notes': rev.notes, 'needs_equipment_review': rev.needs_equipment_review, 'needs_legacy_review': rev.needs_legacy_review, 'equipment_snapshot': rev.equipment_snapshot_id, 'equipment_applicability_known': bool(rev.equipment_snapshot_id or rev.equipment_resolution_id), 'calculation_status': rev.calculation_status, 'calculation_reason': rev.calculation_reason,
+            'readings': readings,
+            'deliveries': fields(rev.deliveries, ['id', 'tank_id', 'delivery_date', 'purchased', 'received', 'supplier', 'reference']),
+            'movements': fields(rev.movements, ['id', 'tank_id', 'kind', 'quantity', 'through_nozzle', 'description']),
+            'financial_facts': fields(rev.financial_facts, ['id', 'classification', 'amount', 'product_type', 'fact_date', 'description', 'reference', 'recipient', 'payment_method']),
+            'evidence': list(rev.evidence.values('id', 'reading_id', 'delivery_id', 'financial_fact_id', 'uploaded_by_id', 'uploaded_at', 'sha256'))}
+
+
+def stage_status(day, stage):
+    submitted = current(day, stage) if day else None
+    draft = day.revisions.filter(stage=stage, status='draft').first() if day else None
+    deadline = submission_deadline(day.trading_date) if day else None
+    incomplete = bool(submitted and (submitted.needs_equipment_review or submitted.needs_legacy_review))
+    state = 'incomplete' if incomplete else ('submitted' if submitted else ('draft' if draft else 'missing'))
+    return {'state': state, 'overdue': (not submitted or incomplete) and timezone.now() > deadline if deadline else False,
+            'official_revision': submitted.id if submitted and not incomplete else None, 'incomplete_revision': submitted.id if incomplete else None, 'draft_revision': draft.id if draft else None}
+
+
+class TradingDayView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, trading_date):
+        station = station_for(request.user)
+        day_value = query_date(trading_date)
+        day = TradingDay.objects.filter(station=station, trading_date=day_value).first()
+        if day is None:
+            # Status is useful even when no database row has been created.
+            day = TradingDay(station=station, trading_date=day_value)
+            statuses = {name: {'state': 'missing', 'overdue': timezone.now() > submission_deadline(day_value), 'official_revision': None, 'draft_revision': None} for name in ('operational', 'financial')}
+        else:
+            statuses = {name: stage_status(day, name) for name in ('operational', 'financial')}
+        legacy = DailyEntry.objects.filter(station=station, entry_date=day_value, status='submitted').order_by(F('submitted_at').desc(nulls_last=True), '-id').first()
+        for state in statuses.values():
+            state['legacy_source'] = legacy.id if legacy and state['official_revision'] is None else None
+        return Response({'id': day.pk, 'trading_date': day_value, 'deadline': submission_deadline(day_value), 'stages': statuses,
+                         'legacy_entries_exist': bool(legacy), 'legacy_entry': legacy.id if legacy else None})
+
+
+class DraftCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, trading_date, stage):
+        station = station_for(request.user)
+        if stage not in ('operational', 'financial'):
+            raise Http404
+        day_value = query_date(trading_date)
+        reason = request.data.get('reason', '')
+        expected = request.data.get('expected_official_revision')
+        expected_legacy = request.data.get('legacy_entry')
+        if not isinstance(reason, str):
+            raise ValidationError({'reason': 'Must be text.'})
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            day, _ = TradingDay.objects.get_or_create(station=station, trading_date=day_value)
+            latest = current(day, stage)
+            existing = day.revisions.filter(stage=stage, status='draft').first()
+            if existing:
+                if (existing.draft_owner_id or existing.created_by_id) != request.user.id:
+                    raise ValidationError({'detail': 'Another user owns the existing draft.'})
+                if existing.correction_reason != reason or existing.previous_revision_id != expected or (existing.legacy_entry_id != expected_legacy and existing.previous_revision_id is None):
+                    raise ValidationError({'detail': 'Existing draft was created with different correction parameters.'})
+                return Response(detail(existing))
+            if latest and (not reason.strip() or expected != latest.id):
+                raise ValidationError({'detail': 'A correction requires a reason and expected_official_revision matching the current submission.'})
+            if not latest and expected is not None:
+                raise ValidationError({'expected_official_revision': 'No current revision exists.'})
+            legacy = DailyEntry.objects.filter(station=station, entry_date=day_value, status=DailyEntry.Status.SUBMITTED).order_by(F('submitted_at').desc(nulls_last=True), '-id').first()
+            if latest:
+                # Older 0023–0026 stages may predate explicit legacy lineage.
+                # Preserve those revisions and require a new, explained link.
+                if latest.legacy_entry_id:
+                    legacy = latest.legacy_entry
+                    if expected_legacy is not None and expected_legacy != legacy.pk:
+                        raise ValidationError({'legacy_entry': 'Legacy lineage cannot be changed.'})
+                elif legacy and (not reason.strip() or expected_legacy != legacy.pk):
+                    raise ValidationError({'legacy_entry': 'This existing stage predates legacy lineage; supply the legacy entry ID and a correction reason.'})
+                elif not legacy and expected_legacy is not None:
+                    raise ValidationError({'legacy_entry': 'No current legacy submission exists for this date.'})
+            elif legacy and (not reason.strip() or expected_legacy != legacy.pk):
+                raise ValidationError({'legacy_entry': 'Provide the current legacy entry ID and a correction reason.'})
+            elif not legacy and expected_legacy is not None:
+                raise ValidationError({'legacy_entry': 'No current legacy submission exists for this date.'})
+            rev = StageRevision.objects.create(day=day, stage=stage, created_by=request.user, draft_owner=request.user, previous_revision=latest, legacy_entry=legacy, correction_reason=reason)
+        return Response(detail(rev), status=201)
+
+
+class RevisionView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, revision_id):
+        return Response(detail(authorized_revision(request, revision_id)))
+
+    def patch(self, request, revision_id):
+        serializer = DraftInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        station = station_for(request.user)
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            rev = authorized_revision(request, revision_id)
+            if rev.status != 'draft' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
+                raise ValidationError({'detail': 'Only the draft creator may edit an unfinished draft.'})
+            if rev.version != data['expected_version']:
+                raise ValidationError({'expected_version': 'Draft has changed; reload it.'})
+            if rev.stage == 'operational' and 'financial_facts' in data or rev.stage == 'financial' and any(k in data for k in ('readings', 'deliveries', 'movements')):
+                raise ValidationError({'detail': 'Facts do not belong to this stage.'})
+            if 'readings' in data:
+                seen = set()
+                for item in data['readings']:
+                    kind = 'nozzle' if 'nozzle' in item else 'tank'
+                    equipment_id = item[kind]
+                    if (kind, equipment_id) in seen:
+                        raise ValidationError({'readings': 'Duplicate equipment.'})
+                    seen.add((kind, equipment_id))
+                    valid = Nozzle.objects.filter(pk=equipment_id, pump__station=station).exists() if kind == 'nozzle' else Tank.objects.filter(pk=equipment_id, station=station).exists()
+                    if not valid:
+                        raise ValidationError({'readings': 'Equipment is not in your station.'})
+                    row, _ = StageReading.objects.get_or_create(revision=rev, **{kind + '_id': equipment_id}, defaults={'closing': item['closing']})
+                    row.closing = item['closing']
+                    row.save(update_fields=['closing'])
+                removed = rev.readings.exclude(id__in=[r.id for r in rev.readings.all() if (('nozzle', r.nozzle_id) if r.nozzle_id else ('tank', r.tank_id)) in seen])
+                if removed.filter(evidence__isnull=False).exists():
+                    raise ValidationError({'readings': 'Readings with evidence cannot be removed.'})
+                removed.delete()
+            for field, model in [('deliveries', StageDelivery), ('movements', StageMovement), ('financial_facts', StageFinancialFact)]:
+                if field not in data:
+                    continue
+                rows = data[field]
+                for item in rows:
+                    if 'tank' in item:
+                        if not Tank.objects.filter(pk=item['tank'], station=station).exists():
+                            raise ValidationError({field: 'Tank is not in your station.'})
+                        item['tank_id'] = item.pop('tank')
+                retained = []
+                for item in rows:
+                    row_id = item.pop('id', None)
+                    if row_id is None:
+                        row = model.objects.create(revision=rev, **item)
+                    else:
+                        if row_id in retained:
+                            raise ValidationError({field: 'Duplicate fact ID.'})
+                        row = model.objects.filter(pk=row_id, revision=rev).first()
+                        if row is None:
+                            raise ValidationError({field: 'Fact does not belong to this draft.'})
+                        for key, value in item.items():
+                            setattr(row, key, value)
+                        row.save()
+                    retained.append(row.id)
+                removed = model.objects.filter(revision=rev).exclude(pk__in=retained)
+                if field == 'deliveries' and StageEvidence.objects.filter(delivery__in=removed).exists():
+                    raise ValidationError({field: 'Facts with evidence cannot be removed.'})
+                if field == 'financial_facts' and StageEvidence.objects.filter(financial_fact__in=removed).exists():
+                    raise ValidationError({field: 'Facts with evidence cannot be removed.'})
+                removed.delete()
+            if 'notes' in data:
+                rev.notes = data['notes']
+            rev.version += 1
+            rev.save(update_fields=['notes', 'version'])
+        return Response(detail(rev))
+
+
+class SubmissionView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, revision_id):
+        station = station_for(request.user)
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            rev = authorized_revision(request, revision_id)
+            if rev.status == 'submitted':
+                if rev.submitted_by_id != request.user.id:
+                    raise Http404
+                return Response(detail(rev))
+            if (rev.draft_owner_id or rev.created_by_id) != request.user.id:
+                raise Http404
+            if request.data.get('expected_version') != rev.version:
+                raise ValidationError({'expected_version': 'Draft has changed; reload it.'})
+            latest = current(rev.day, rev.stage)
+            if (latest.id if latest else None) != rev.previous_revision_id:
+                raise ValidationError({'detail': 'Official revision has changed; create a new correction.'})
+            if rev.stage == 'operational':
+                # Only enforce a dated observed snapshot. Older activation states
+                # cannot be recovered from legacy current-state booleans.
+                from ..services.stage_deadlines import LAGOS
+                today = timezone.localdate(timezone=LAGOS)
+                snapshot = EquipmentSnapshot.objects.filter(station=station, effective_from__lte=rev.day.trading_date).order_by('-effective_from', '-id').first()
+                if rev.day.trading_date == today and snapshot is None:
+                    snapshot = capture_equipment_snapshot(station, request.user, today)
+                resolution = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=rev.day.trading_date).order_by('-id').first()
+                if resolution is None and snapshot is None:
+                    raise ValidationError({'equipment': 'Historical equipment applicability is unknown. An owner must verify it for this trading date; the draft and evidence remain saved.'})
+                rev.equipment_snapshot = snapshot if resolution is None else None
+                rev.equipment_resolution = resolution
+                config = resolution or snapshot
+                required_nozzles = set(config.nozzle_ids)
+                required_tanks = set(config.tank_ids)
+                rows = list(rev.readings.select_related('nozzle__pump').all())
+                if required_nozzles - {r.nozzle_id for r in rows} or required_tanks - {r.tank_id for r in rows}:
+                    raise ValidationError({'readings': 'All active nozzles and tanks require closing readings.'})
+                if any((r.nozzle_id is not None and r.nozzle_id not in required_nozzles) or (r.tank_id is not None and r.tank_id not in required_tanks) for r in rows):
+                    raise ValidationError({'readings': 'A reading refers to equipment not active in the dated configuration.'})
+                for row in rows:
+                    photos = list(row.evidence.all())
+                    if not photos or not any(photo.file.storage.exists(photo.file.name) for photo in photos):
+                        raise ValidationError({'evidence': 'Each reading requires an accessible photograph.'})
+                for row in rows:
+                    opening_for(row)
+            else:
+                types = list(rev.financial_facts.values_list('classification', flat=True))
+                for name in ('gross_cash_sales', 'actual_remaining_cash'):
+                    if name not in types:
+                        raise ValidationError({'financial_facts': f'At least one {name} is required.'})
+            rev.status = 'submitted'
+            rev.submitted_at = timezone.now()
+            rev.submitted_by = request.user
+            rev.version += 1
+            rev.save(update_fields=['status', 'submitted_at', 'submitted_by', 'version', 'equipment_snapshot', 'equipment_resolution'])
+            invalidate_after_revision(rev)
+        # Optional downstream processing runs after the facts commit. A failure
+        # here cannot undo the completed submission or historical invalidation.
+        try:
+            process_submitted_stage(rev)
+        except Exception:
+            logger.exception('Downstream stage processing failed for %s', rev.pk)
+            StageRevision.objects.filter(pk=rev.pk, calculation_reason='Two-stage reconciliation is not yet implemented.').update(
+                calculation_status='unavailable', calculation_reason='Downstream processing failed; facts were saved and require review.')
+            rev.refresh_from_db()
+        return Response(detail(rev))
+
+
+class RevisionHistoryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, trading_date, stage):
+        station = station_for(request.user)
+        if stage not in ('operational', 'financial'):
+            raise Http404
+        rows = StageRevision.objects.filter(day__station=station, day__trading_date=query_date(trading_date), stage=stage).select_related('day').order_by('-created_at', '-id')
+        return Response([detail(row) for row in rows])
+
+
+class EvidenceView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, revision_id):
+        station = station_for(request.user)
+        try:
+            key = uuid.UUID(request.data.get('idempotency_key', ''))
+            reading_id = int(request.data['reading']) if request.data.get('reading') else None
+            delivery_id = int(request.data['delivery']) if request.data.get('delivery') else None
+            financial_fact_id = int(request.data['financial_fact']) if request.data.get('financial_fact') else None
+            if sum(bool(value) for value in (reading_id, delivery_id, financial_fact_id)) > 1:
+                raise ValueError('Evidence can reference a reading or delivery, not both.')
+        except (ValueError, TypeError):
+            raise ValidationError({'detail': 'Provide a UUID idempotency_key and valid reading ID.'})
+        image = request.FILES.get('image')
+        image_field = serializers.ImageField()
+        if not image:
+            raise ValidationError({'image': 'A photograph is required.'})
+        digest = hashlib.sha256()
+        for chunk in image.chunks():
+            digest.update(chunk)
+        image.seek(0)
+        saved_name = None
+        try:
+            with transaction.atomic():
+                Station.objects.select_for_update().get(pk=station.pk)
+                rev = authorized_revision(request, revision_id)
+                if rev.status != 'draft' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
+                    raise Http404
+                if rev.stage == 'financial' and (reading_id or delivery_id) or rev.stage == 'operational' and financial_fact_id:
+                    raise ValidationError({'detail': 'Financial evidence cannot refer to an operational reading or delivery.'})
+                if rev.stage == 'operational' and not delivery_id:
+                    try:
+                        image_field.run_validation(image)
+                    except DjangoValidationError as exc:
+                        raise ValidationError({'image': exc.messages})
+                    image.seek(0)
+                existing = rev.evidence.filter(request_key=key).first()
+                if existing:
+                    if existing.sha256 != digest.hexdigest() or existing.reading_id != reading_id or existing.delivery_id != delivery_id or existing.financial_fact_id != financial_fact_id or existing.uploaded_by_id != request.user.id:
+                        raise ValidationError({'idempotency_key': 'Key already used for different evidence.'})
+                    return Response({'id': existing.pk, 'replayed': True})
+                if reading_id and not rev.readings.filter(pk=reading_id).exists():
+                    raise ValidationError({'reading': 'Reading must belong to this draft.'})
+                if delivery_id and not rev.deliveries.filter(pk=delivery_id).exists():
+                    raise ValidationError({'delivery': 'Delivery must belong to this draft.'})
+                if financial_fact_id and not rev.financial_facts.filter(pk=financial_fact_id).exists():
+                    raise ValidationError({'financial_fact': 'Financial fact must belong to this draft.'})
+                evidence = StageEvidence(revision=rev, reading_id=reading_id, delivery_id=delivery_id, financial_fact_id=financial_fact_id, uploaded_by=request.user, request_key=key, sha256=digest.hexdigest())
+                evidence.file.save(image.name, image, save=False)
+                saved_name = evidence.file.name
+                evidence.save()
+        except Exception:
+            if saved_name:
+                evidence.file.storage.delete(saved_name)
+            raise
+        return Response({'id': evidence.pk, 'replayed': False}, status=201)
+
+
+class EvidenceDownloadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, evidence_id):
+        station = station_for(request.user)
+        evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
+        if evidence is None:
+            raise Http404
+        response = FileResponse(evidence.file.open('rb'), as_attachment=True)
+        response['Cache-Control'] = 'private, no-store'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+    def delete(self, request, evidence_id):
+        station = station_for(request.user)
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            evidence = StageEvidence.objects.select_related('revision').filter(pk=evidence_id, revision__day__station=station).first()
+            if evidence is None or evidence.revision.status != 'draft' or (evidence.revision.draft_owner_id or evidence.revision.created_by_id) != request.user.id:
+                raise Http404
+            storage, name = evidence.file.storage, evidence.file.name
+            evidence.delete()
+            transaction.on_commit(lambda: storage.delete(name))
+        return Response(status=204)
+
+
+class OfficialView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, trading_date, stage):
+        station = station_for(request.user)
+        if stage not in ('operational', 'financial'):
+            raise Http404
+        rev = official_revisions(station).filter(day__trading_date=query_date(trading_date), stage=stage).select_related('day').first()
+        if rev is None:
+            raise Http404
+        return Response(detail(rev))
+
+
+class HistoricalEquipmentView(APIView):
+    """Owner attestations apply only to the stated day; they never backfill history."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, trading_date):
+        station = station_for(request.user)
+        day = query_date(trading_date)
+        rows = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=day).order_by('-id')
+        return Response(list(rows.values('id', 'trading_date', 'nozzle_ids', 'tank_ids', 'reason', 'recorded_by_id', 'recorded_at', 'supersedes_id')))
+
+    def post(self, request, trading_date):
+        station = station_for(request.user, write=True)
+        day = query_date(trading_date)
+        from ..services.stage_deadlines import LAGOS
+        if day >= timezone.localdate(timezone=LAGOS):
+            raise ValidationError({'date': 'Historical attestations apply to past trading dates only.'})
+        class Input(serializers.Serializer):
+            nozzle_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), allow_empty=True)
+            tank_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), allow_empty=True)
+            reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
+            expected_revision = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+        data = Input(data=request.data)
+        data.is_valid(raise_exception=True)
+        values = data.validated_data
+        for name in ('nozzle_ids', 'tank_ids'):
+            if len(values[name]) != len(set(values[name])):
+                raise ValidationError({name: 'Duplicate equipment IDs are not allowed.'})
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            if StageRevision.objects.filter(day__station=station, day__trading_date=day, stage='operational', status='submitted', needs_equipment_review=False, needs_legacy_review=False).exists():
+                raise ValidationError({'detail': 'An operational submission already exists; historical configuration cannot be changed.'})
+            latest = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=day).order_by('-id').first()
+            if values.get('expected_revision') != (latest.pk if latest else None):
+                raise ValidationError({'expected_revision': 'Equipment attestation changed; reload before editing.'})
+            if Nozzle.objects.filter(pump__station=station, id__in=values['nozzle_ids']).count() != len(values['nozzle_ids']):
+                raise ValidationError({'nozzle_ids': 'All nozzles must belong to this station.'})
+            if Tank.objects.filter(station=station, id__in=values['tank_ids']).count() != len(values['tank_ids']):
+                raise ValidationError({'tank_ids': 'All tanks must belong to this station.'})
+            obj = HistoricalEquipmentResolution.objects.create(station=station, trading_date=day, nozzle_ids=values['nozzle_ids'], tank_ids=values['tank_ids'], reason=values['reason'], recorded_by=request.user, supersedes=latest)
+        return Response({'id': obj.id, 'trading_date': day, 'nozzle_ids': obj.nozzle_ids, 'tank_ids': obj.tank_ids, 'reason': obj.reason, 'recorded_by': obj.recorded_by_id, 'recorded_at': obj.recorded_at, 'supersedes': obj.supersedes_id}, status=201)
+
+
+class DraftHandoverView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, revision_id):
+        station = station_for(request.user, write=True)
+        class Input(serializers.Serializer):
+            manager = serializers.IntegerField(min_value=1)
+            reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
+            expected_version = serializers.IntegerField(min_value=1)
+            idempotency_key = serializers.UUIDField()
+        data = Input(data=request.data)
+        data.is_valid(raise_exception=True)
+        values = data.validated_data
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            rev = authorized_revision(request, revision_id)
+            existing = DraftHandover.objects.filter(revision=rev, request_key=values['idempotency_key']).first()
+            if existing:
+                if existing.to_user_id != values['manager'] or existing.reason != values['reason'] or existing.actor_id != request.user.id:
+                    raise ValidationError({'idempotency_key': 'Key is already used for a different handover.'})
+                return Response(detail(rev))
+            if rev.status != 'draft':
+                raise ValidationError({'detail': 'Only drafts can be handed over.'})
+            if rev.version != values['expected_version']:
+                raise ValidationError({'expected_version': 'Draft has changed; reload before handover.'})
+            manager = User.objects.filter(pk=values['manager'], station=station, role=User.Role.MANAGER, is_active=True).first()
+            if manager is None:
+                raise ValidationError({'manager': 'Choose an active manager assigned to this station.'})
+            old_owner = rev.draft_owner or rev.created_by
+            if old_owner.pk == manager.pk:
+                raise ValidationError({'manager': 'This manager already owns the draft.'})
+            DraftHandover.objects.create(revision=rev, from_user=old_owner, to_user=manager, actor=request.user, reason=values['reason'], request_key=values['idempotency_key'])
+            rev.draft_owner = manager
+            rev.version += 1
+            rev.save(update_fields=['draft_owner', 'version'])
+        return Response(detail(rev))

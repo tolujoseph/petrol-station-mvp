@@ -241,133 +241,7 @@ class DailyEntryCreateView(APIView):
         }
 
     def post(self, request):
-        if not IsManager().has_permission(request, self):
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied('You must be a manager assigned to a station.')
-        serializer = DailyEntrySerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        fingerprint = submission_fingerprint(serializer.validated_data)
-
-        raw_key = request.headers.get("Idempotency-Key")
-        idempotency_key = None
-
-        if raw_key:
-            try:
-                idempotency_key = uuid.UUID(raw_key)
-            except (ValueError, TypeError, AttributeError):
-                raise ValidationError({
-                    "Idempotency-Key": "Provide a valid UUID."
-                })
-
-        station = request.user.station
-
-        if idempotency_key:
-            existing = DailyEntry.objects.filter(
-                station=station,
-                idempotency_key=idempotency_key,
-            ).first()
-
-            if existing:
-                if existing.manager_id != request.user.id:
-                    raise ValidationError({'Idempotency-Key': 'This key is already in use.'})
-                if existing.request_fingerprint != fingerprint:
-                    raise ValidationError({'Idempotency-Key': 'Request differs from the original or cannot be verified; review the existing entry.'})
-                return self.entry_response(existing, replayed=True)
-
-        data = serializer.validated_data
-        pump_inputs = data.pop("pump_readings")
-        tank_inputs = data.pop("tank_readings")
-        transaction_inputs = data.pop("financial_transactions", [])
-        entry_date = data.pop("entry_date", timezone.localdate())
-        notes = data.pop("notes", "")
-
-        pump_ids = [item["pump"].id for item in pump_inputs]
-        tank_ids = [item["tank"].id for item in tank_inputs]
-
-        if Pump.objects.filter(
-            id__in=pump_ids,
-            station=station,
-            active=True,
-        ).count() != len(set(pump_ids)):
-            raise ValidationError({
-                "pump_readings": (
-                    "One or more pumps are invalid for this station."
-                )
-            })
-
-        if Tank.objects.filter(
-            id__in=tank_ids,
-            station=station,
-            active=True,
-        ).count() != len(set(tank_ids)):
-            raise ValidationError({
-                "tank_readings": (
-                    "One or more tanks are invalid for this station."
-                )
-            })
-
-        try:
-            with transaction.atomic():
-                entry = DailyEntry.objects.create(
-                    station=station,
-                    manager=request.user,
-                    entry_date=entry_date,
-                    idempotency_key=idempotency_key,
-                    request_fingerprint=fingerprint if idempotency_key else None,
-                    status=DailyEntry.Status.DRAFT,
-                    notes=notes,
-                )
-
-                pump_reading_ids = []
-                tank_reading_ids = []
-
-                for item in pump_inputs:
-                    reading = PumpReading.objects.create(
-                        daily_entry=entry,
-                        pump=item["pump"],
-                        closing_reading=item["closing_reading"],
-                    )
-                    pump_reading_ids.append(reading.id)
-
-                for item in tank_inputs:
-                    reading = TankReading.objects.create(
-                        daily_entry=entry,
-                        tank=item["tank"],
-                        closing_reading=item["closing_reading"],
-                    )
-                    tank_reading_ids.append(reading.id)
-
-                for item in transaction_inputs:
-                    FinancialTransaction.objects.create(
-                        daily_entry=entry,
-                        **item,
-                    )
-
-        except IntegrityError:
-            if idempotency_key:
-                existing = DailyEntry.objects.filter(
-                    station=station,
-                    idempotency_key=idempotency_key,
-                ).first()
-
-                if existing:
-                    if existing.manager_id != request.user.id:
-                        raise ValidationError({'Idempotency-Key': 'This key is already in use.'})
-                    if existing.request_fingerprint != fingerprint:
-                        raise ValidationError({'Idempotency-Key': 'Request differs from the original or cannot be verified; review the existing entry.'})
-                    return self.entry_response(existing, replayed=True)
-
-            raise
-
-        return Response({
-            "id": entry.id,
-            "entry_date": entry.entry_date,
-            "status": entry.status,
-            "notes": entry.notes,
-            "pump_reading_ids": pump_reading_ids,
-            "tank_reading_ids": tank_reading_ids,
-            "replayed": False,
-        }, status=status.HTTP_201_CREATED)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
     @staticmethod
     def entry_response(entry, replayed=False):
@@ -478,106 +352,10 @@ class DailyEntryDetailView(APIView):
         }
 
     def patch(self, request, entry_id):
-        if not IsManager().has_permission(request, self):
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied()
-        with transaction.atomic():
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-                status=DailyEntry.Status.DRAFT,
-            ).first()
-            if entry is None:
-                raise Http404("Editable draft not found.")
-
-            serializer = DailyEntrySerializer(data=request.data, partial=True)
-            serializer.is_valid(raise_exception=True)
-            data = serializer.validated_data
-
-            pump_inputs = data.pop("pump_readings", None)
-            tank_inputs = data.pop("tank_readings", None)
-            transaction_inputs = data.pop("financial_transactions", None)
-
-            if "entry_date" in data:
-                entry.entry_date = data["entry_date"]
-            if "notes" in data:
-                entry.notes = data["notes"]
-            entry.save(update_fields=["entry_date", "notes"])
-
-            if pump_inputs is not None:
-                pump_ids = [item["pump"].id for item in pump_inputs]
-                if Pump.objects.filter(
-                    id__in=pump_ids, station=request.user.station, active=True
-                ).count() != len(set(pump_ids)):
-                    raise ValidationError({"pump_readings": "One or more pumps are invalid for this station."})
-                existing = {row.pump_id: row for row in entry.pump_readings.select_related("pump")}
-                incoming_ids = set(pump_ids)
-                removed_readings = entry.pump_readings.exclude(pump_id__in=incoming_ids)
-                removed_evidence = [evidence for reading in removed_readings for evidence in reading.evidence_photos.all()]
-                schedule_evidence_file_deletion(removed_evidence)
-                removed_readings.delete()
-                for item in pump_inputs:
-                    pump_id = item["pump"].id
-                    row = existing.get(pump_id)
-                    if row:
-                        row.closing_reading = item["closing_reading"]
-                        row.save(update_fields=["closing_reading"])
-                    else:
-                        PumpReading.objects.create(daily_entry=entry, **item)
-
-            if tank_inputs is not None:
-                tank_ids = [item["tank"].id for item in tank_inputs]
-                if Tank.objects.filter(
-                    id__in=tank_ids, station=request.user.station, active=True
-                ).count() != len(set(tank_ids)):
-                    raise ValidationError({"tank_readings": "One or more tanks are invalid for this station."})
-                existing = {row.tank_id: row for row in entry.tank_readings.select_related("tank")}
-                incoming_ids = set(tank_ids)
-                removed_readings = entry.tank_readings.exclude(tank_id__in=incoming_ids)
-                removed_evidence = [evidence for reading in removed_readings for evidence in reading.evidence_photos.all()]
-                schedule_evidence_file_deletion(removed_evidence)
-                removed_readings.delete()
-                for item in tank_inputs:
-                    tank_id = item["tank"].id
-                    row = existing.get(tank_id)
-                    if row:
-                        row.closing_reading = item["closing_reading"]
-                        row.save(update_fields=["closing_reading"])
-                    else:
-                        TankReading.objects.create(daily_entry=entry, **item)
-
-            if transaction_inputs is not None:
-                entry.financial_transactions.all().delete()
-                FinancialTransaction.objects.bulk_create([
-                    FinancialTransaction(daily_entry=entry, **item)
-                    for item in transaction_inputs
-                ])
-
-        return Response(self.entry_detail(entry))
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
     def delete(self, request, entry_id):
-        if not IsManager().has_permission(request, self):
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied()
-        with transaction.atomic():
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-            ).first()
-            if entry is None:
-                raise Http404("Daily entry not found.")
-            if entry.status != DailyEntry.Status.DRAFT:
-                raise ValidationError("Only a draft can be discarded.")
-            evidence_rows = list(PumpReadingEvidence.objects.filter(
-                pump_reading__daily_entry=entry
-            )) + list(TankReadingEvidence.objects.filter(
-                tank_reading__daily_entry=entry
-            ))
-            schedule_evidence_file_deletion(evidence_rows)
-            entry.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 class EvidenceUploadBaseView(APIView):
@@ -590,38 +368,7 @@ class EvidenceUploadBaseView(APIView):
     input_serializer_class = None
 
     def post(self, request, reading_id):
-        serializer = self.input_serializer_class(data={
-            "images": request.FILES.getlist("images")
-        })
-        serializer.is_valid(raise_exception=True)
-
-        reading = self.reading_model.objects.select_related(
-            "daily_entry"
-        ).filter(
-            id=reading_id,
-            daily_entry__station=request.user.station,
-            daily_entry__manager=request.user,
-            daily_entry__status=DailyEntry.Status.DRAFT,
-        ).first()
-
-        if reading is None:
-            raise Http404("Draft reading not found.")
-
-        evidence_rows = [
-            self.evidence_model(
-                **{self.reading_relation: reading},
-                image=image,
-                uploaded_by=request.user,
-            )
-            for image in serializer.validated_data["images"]
-        ]
-
-        self.evidence_model.objects.bulk_create(evidence_rows)
-
-        return Response({
-            "message": "Evidence uploaded successfully.",
-            "uploaded_count": len(evidence_rows),
-        }, status=status.HTTP_201_CREATED)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 class PumpEvidenceUploadView(EvidenceUploadBaseView):
@@ -640,6 +387,9 @@ class TankEvidenceUploadView(EvidenceUploadBaseView):
 def calculate_submitted_entry(entry):
     try:
         with transaction.atomic():
+            from ..models import StageRevision
+            if StageRevision.objects.filter(day__station=entry.station, day__trading_date__lte=entry.entry_date, status='submitted').exists():
+                raise ValueError('Legacy calculation cannot cross into two-stage trading history; historical reconciliation is unavailable.')
             if DailyResult.objects.filter(daily_entry=entry).exists():
                 raise ValueError('An existing result requires historical review before recalculation.')
             simulation = simulate_daily_entry(entry)
@@ -657,60 +407,14 @@ class FinaliseDailyEntryView(APIView):
     permission_classes = [IsManager]
 
     def post(self, request, entry_id):
-        with transaction.atomic():
-            # Share the configuration lock so price/settings changes cannot race
-            # the creation of a result for this station.
-            from ..models import Station
-            Station.objects.select_for_update().get(pk=request.user.station_id)
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-            ).first()
-
-            if entry is None:
-                raise Http404("Daily entry not found.")
-
-            if entry.status == DailyEntry.Status.SUBMITTED:
-                return Response({
-                    "id": entry.id,
-                    "status": entry.status,
-                    "calculation_status": entry.calculation_status,
-                    "calculation_reason": entry.calculation_reason,
-                    "message": "This entry has already been submitted.",
-                })
-
-            entry.status = DailyEntry.Status.SUBMITTED
-            entry.submitted_at = timezone.now()
-            entry.calculation_status = DailyEntry.CalculationStatus.PENDING
-            entry.save(update_fields=['status', 'submitted_at', 'calculation_status'])
-            calculate_submitted_entry(entry)
-            invalidate_downstream_results(entry)
-
-        return Response({
-            "id": entry.id,
-            "status": entry.status,
-            "calculation_status": entry.calculation_status,
-            "calculation_reason": entry.calculation_reason,
-            "message": "Daily entry submitted; calculation is unavailable." if entry.calculation_status == DailyEntry.CalculationStatus.UNAVAILABLE else "Daily entry submitted successfully.",
-        })
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 class RetryCalculationView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, entry_id):
-        if not request.user.station_id or request.user.role != User.Role.OWNER:
-            raise Http404
-        from ..models import Station
-        with transaction.atomic():
-            Station.objects.select_for_update().get(pk=request.user.station_id)
-            entry = DailyEntry.objects.select_for_update().filter(pk=entry_id, station=request.user.station, status=DailyEntry.Status.SUBMITTED).first()
-            if entry is None:
-                raise Http404
-            if entry.calculation_status != DailyEntry.CalculationStatus.AVAILABLE:
-                calculate_submitted_entry(entry)
-            return Response({'id': entry.id, 'calculation_status': entry.calculation_status, 'calculation_reason': entry.calculation_reason})
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 
@@ -846,6 +550,7 @@ def report_completeness(entries, start_date, end_date):
                 'date': entry.entry_date.isoformat(),
                 'status': entry.calculation_status if entry.calculation_status != DailyEntry.CalculationStatus.AVAILABLE else 'unavailable',
                 'reason': entry.calculation_reason or ('Calculation pending.' if entry.calculation_status == DailyEntry.CalculationStatus.PENDING else 'No saved calculation is available.'),
+                **({'stage_revisions': entry.stage_revisions} if hasattr(entry, 'stage_revisions') else {}),
             })
     missing_count, missing_dates, truncated = None, None, False
     if start_date is not None and end_date is not None:
@@ -971,7 +676,22 @@ def official_report_entries(station, query_params):
     # the same database snapshot, including concurrent invalidations.
     entries = DailyEntry.objects.filter(pk__in=official_daily_entry_ids(station), station=station).select_related('result')
     entries = apply_report_date_filters(entries, query_params, date_field='entry_date')
-    return list(entries.order_by('-entry_date', '-created_at', '-id'))
+    legacy = list(entries.order_by('-entry_date', '-created_at', '-id'))
+    from types import SimpleNamespace
+    from ..services.stages import official_revisions
+    stages = official_revisions(station, include_unreviewed=True).select_related('day')
+    stages = apply_report_date_filters(stages, query_params, date_field='day__trading_date')
+    stage_by_date = {}
+    for stage in stages:
+        stage_by_date.setdefault(stage.day.trading_date, []).append(stage)
+    # Any stage replaces the legacy result for its date: its facts cannot be
+    # mixed with the old combined calculation as though it were current.
+    legacy_dates = {entry.entry_date for entry in legacy}
+    legacy = [entry for entry in legacy if entry.entry_date not in stage_by_date]
+    for day, revisions in stage_by_date.items():
+        reasons = '; '.join(f'{r.stage}: {r.calculation_reason}' + ('; historical equipment review required' if r.needs_equipment_review else '') + ('; legacy lineage unresolved' if r.needs_legacy_review or (day in legacy_dates and not r.legacy_entry_id) else '') for r in revisions)
+        legacy.append(SimpleNamespace(id=None, entry_date=day, calculation_status='unavailable', calculation_reason=reasons, stage_revisions={r.stage: r.pk for r in revisions}))
+    return sorted(legacy, key=lambda item: item.entry_date, reverse=True)
 
 
 class DiscrepancyReportView(APIView):

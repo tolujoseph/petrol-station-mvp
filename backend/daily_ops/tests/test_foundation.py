@@ -285,7 +285,8 @@ class LegacyMigrationTests(TransactionTestCase):
         self.assertEqual(new.get_model('daily_ops', 'ProductReconciliationSettings').objects.count(), 0)
 
     def tearDown(self):
-        MigrationExecutor(connection).migrate(self.migrate_to)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
         super().tearDown()
 
     def test_invalid_legacy_price_is_preserved_and_not_copied(self):

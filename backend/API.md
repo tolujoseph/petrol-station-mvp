@@ -83,120 +83,18 @@ Example request:
 
 `physical_tolerance` controls physical pump-versus-tank reconciliation. `adjustment_tolerance` is stored separately; its legacy validation semantics are not applied by the old calculation; the confirmed product-specific rules are documented in MILESTONE_1.md. The API does not allow editing or deleting an existing settings version.
 
-### GET `/daily-entries/`
+### Legacy daily records: read-only
 
-**Purpose:** Managers list their own resumable drafts. Owners list their station's captured drafts and submissions with calculation status.
+`GET /daily-entries/`, `GET /daily-entries/{id}/`, and
+`GET /evidence/{pump|tank}/{id}/image/` retain station-scoped historical
+access. Managers can read their own legacy records; owners can review their
+station's captured records and evidence.
 
-**Access:** Authenticated Manager assigned to a station.
-
-### POST `/daily-entries/`
-
-**Purpose:** Create a draft containing a station's daily readings and financial transactions. Drafts can later be retrieved and updated. After any evidence upload, call `POST /daily-entries/{entry_id}/finalise/` to record the submission and attempt calculation. Mandatory photographs belong to the replacement Milestone 2 workflow.
-
-**Access:** Authenticated Manager assigned to a station.
-
-#### Request body
-
-```json
-{
-  "entry_date": "2026-10-09",
-  "pump_readings": [
-    {
-      "pump": 1,
-      "closing_reading": "1100.00"
-    }
-  ],
-  "tank_readings": [
-    {
-      "tank": 1,
-      "closing_reading": "4900.00"
-    }
-  ],
-  "financial_transactions": [
-    {
-      "product_type": "PMS",
-      "transaction_type": "POS",
-      "amount": "150.00",
-      "description": "POS sales"
-    },
-    {
-      "product_type": "PMS",
-      "transaction_type": "cash_bank",
-      "amount": "6.00",
-      "description": "Cash sales"
-    },
-    {
-      "product_type": "PMS",
-      "transaction_type": "expense",
-      "amount": "5.00",
-      "description": "Station expenses"
-    }
-  ]
-}
-```
-
-The IDs shown for the pump and tank are examples; use IDs returned by your backend for the authenticated user's station.
-
-#### Draft lifecycle endpoints
-
-- `GET /daily-entries/{entry_id}/`: retrieve captured station facts, calculation status, readings, transaction rows, notes and evidence IDs/URLs. Managers see their own entries; owners see all entries of their station.
-- `PATCH /daily-entries/{entry_id}/`: update a draft. Existing reading records are updated in place for equipment that remains selected, preserving its uploaded evidence. Removing equipment removes its reading and evidence.
-- `DELETE /daily-entries/{entry_id}/`: permanently discard a draft and associated records. The frontend must require explicit confirmation before calling this endpoint.
-
-Only the creating manager can update or discard a draft. Owners can read station entries and evidence, including drafts. Cross-station entries are not exposed. Submitted entries cannot be edited or deleted through the draft endpoint.
-
-#### Transaction types
-
-- `POS`
-- `cash_bank`
-- `CREDIT`
-- `expense`
-- `transfer`
-- `shell_deposit`
-
-Supported product types are `PMS` and `AGO`.
-
-#### Successful response
-
-HTTP `201 Created`
-
-The response contains the new draft ID, status, date, notes and reading IDs. Reconciliation results are created only after finalisation.
-
-### POST `/daily-entries/{entry_id}/finalise/`
-
-**Purpose:** Preserve submitted facts and attempt reconciliation. A calculation failure does not undo the submission.
-
-**Access:** The manager who created the draft, assigned to the same station.
-
-The response includes `submitted`, `calculation_status` and `calculation_reason`. On calculation failure it remains submitted with status `unavailable`; no partial result is retained. The owner may use `POST /daily-entries/{id}/retry-calculation/` after dependencies are resolved. Legacy evidence remains optional until Milestone 2.
-
-A saved daily result contains fields such as:
-
-- `station`
-- `entry_date`
-- `pump_volume`
-- `tank_movement`
-- `physical_difference`
-- `physical_within_tolerance` (nullable for results calculated before this field was introduced)
-- `expected_revenue`
-- `actual_sales`
-- `financial_difference`
-- `fuel_cost`
-- `gross_profit`
-- `expenses`
-- `net_profit`
-- `calculated_at`
-
-The `station` and `manager` are derived from the authenticated user, not from the request body.
-
-#### Validation and errors
-
-- `400 Bad Request`: Invalid fields, negative amounts, duplicate readings, readings for another station, invalid settings, or a duplicate effective date.
-- `403 Forbidden`: The user lacks the required Manager role or station assignment.
-- `401 Unauthorized`: The request is not authenticated.
-- `500 Internal Server Error`: An unexpected calculation failure prevents the submission from completing.
-
-Failed submissions should not leave partial daily-entry records behind.
+Legacy `POST /daily-entries/`, `PATCH` and `DELETE /daily-entries/{id}/`,
+`POST /daily-entries/{id}/finalise/`, `POST /daily-entries/{id}/retry-calculation/`,
+and legacy pump/tank evidence uploads return HTTP 410 with an instruction to
+use the two-stage submission endpoints. Existing records and files are not
+modified. This is a breaking write-contract change; see the Milestone 2 section.
 
 ### GET `/reports/daily-results/` and `/reports/discrepancies/`
 
@@ -264,10 +162,153 @@ Product pricing, landing costs and reconciliation settings are selected accordin
 - Send monetary amounts and meter readings as decimal strings.
 - Do not send the station ID or manager ID when submitting a daily entry.
 - Use the actual pump and tank IDs supplied by the backend.
-- The latest successfully submitted entry for a station/date is the official entry for reporting and for future reading baselines. A newer draft does not replace it; a later successful submission for the same date becomes the official version while earlier records remain stored.
+- The latest submitted revision of each stage is official. Drafts never replace submitted revisions. Legacy facts remain separately accessible and their unreplaced stage is referenced by `legacy_source`.
 - The frontend should display validation errors returned by the API rather than assuming every request succeeds.
 - The current API uses session-based authentication; cross-origin frontend integration may require appropriate CSRF and CORS configuration.
 
 ## 6. Current scope
 
-This document covers the legacy daily submission and reporting APIs. Equipment, opening readings, independent prices and product-specific settings are documented in MILESTONE_1.md; their integration with the new submission and reconciliation workflows remains outstanding.
+Legacy records are read-only. Equipment, openings, prices and settings are documented in MILESTONE_1.md. The two-stage collection contract follows; full reconciliation belongs to later milestones.
+## Milestone 2 stage collection
+
+The new endpoints are station-scoped and require an authenticated manager or
+owner assigned to that station. Either role can create its own draft and submit
+it; owners can independently inspect all station revisions and evidence. A draft
+is editable only by its creator. All dates are ISO trading dates. Both deadlines
+are 12:00 Africa/Lagos on the day after the trading date, regardless of the UTC
+calendar date. Submissions after that instant are accepted and returned as late.
+
+* `GET /api/trading-days/2026-02-01/` returns the deadline and independent stage
+  states (`missing`, `draft`, `submitted`, `incomplete`), `overdue`, official and draft IDs.
+  A missing-day response before its deadline is, for example:
+
+```json
+{"id":null,"trading_date":"2026-02-01","deadline":"2026-02-02T12:00:00+01:00","stages":{"operational":{"state":"missing","overdue":false,"official_revision":null,"draft_revision":null,"legacy_source":null},"financial":{"state":"missing","overdue":false,"official_revision":null,"draft_revision":null,"legacy_source":null}},"legacy_entries_exist":false,"legacy_entry":null}
+```
+
+* `POST /api/trading-days/2026-02-01/operational/draft/` creates a draft; use
+  `financial` for the other stage. To correct an official stage use
+  `{"expected_official_revision":42,"reason":"corrected reading"}`. The
+  previous revision must still be official. Repeating the identical request by
+  the creator returns the existing draft; changed correction parameters fail.
+* `PATCH /api/stage-revisions/42/` updates a draft. Include its current
+  `expected_version`; stale edits return 400. Supplied lists replace that fact
+  list, and omitted lists remain unchanged. For example:
+
+```json
+{"expected_version":1,"notes":"evening","readings":[{"nozzle":12,"closing":"105.00"},{"tank":7,"closing":"900.00"}],"deliveries":[{"tank":7,"delivery_date":"2026-02-01","purchased":"100.00","received":"98.00","supplier":"Supplier","reference":"DN-1"}],"movements":[{"tank":7,"kind":"return","quantity":"2.00","through_nozzle":true}]}
+```
+
+  Readings with evidence and deliveries with attached evidence cannot be
+  removed by a draft edit. Include the existing `id` in delivery or financial
+  facts to edit them in place and preserve linked evidence; facts with evidence
+  cannot be removed. Closing readings are nonnegative, but
+  a closing below its opening and a received quantity above or below purchased
+  are preserved. Movement kinds are `return`, `calibration`, `vehicle`,
+  `generator`, and `other`.
+* A financial patch uses `financial_facts` instead of operational lists:
+
+```json
+{"expected_version":1,"financial_facts":[{"classification":"gross_cash_sales","amount":"3000.00","product_type":"PMS"},{"classification":"actual_remaining_cash","amount":"2500.00"},{"classification":"pos_sales","amount":"400.00","reference":"POS 1"},{"classification":"sales_transfer","amount":"100.00"},{"classification":"expense","amount":"500.00","description":"repairs","recipient":"Vendor","payment_method":"cash","fact_date":"2026-02-01"},{"classification":"internal_transfer","amount":"1000.00"}]}
+```
+
+  Other supported classifications are `credit_sales`, `deposit`, `repayment`,
+  `imprest`, `owner_drawing` and `other`. They are stored facts; no sales,
+  expense, banking or profit calculation is performed. A financial submission
+  requires gross-cash and independently entered remaining-cash facts; zero is
+  valid and multiple product-attributed facts are supported. Multiple other facts are supported.
+* `POST /api/stage-revisions/42/evidence/` uses multipart fields `image`,
+  `idempotency_key` (UUID), and at most one of `reading`, `delivery`, or `financial_fact`. Reading evidence
+  must be a valid image; delivery evidence may be a document. Omit both for
+  general stage evidence; financial-stage attachments may be documents. The
+  same key, bytes and target replay the saved ID while the draft is editable; a reused key with different bytes or target is rejected. Files are stored
+  before the database row and cleaned up on ordinary database failure. A storage
+  backend failure or process crash can still leave an orphaned file: storage
+  reconciliation and private production object storage belong to Milestone 8.
+* `POST /api/stage-revisions/42/submit/` takes `{"expected_version":2}`.
+  Missing known required readings or photographs returns 400 and preserves the
+  draft. Repeating a successful submission by its actor returns the same
+  submission. Successful submissions remain immutable; a correction is a new
+  revision with its own facts and evidence. No owner approval is required.
+* `GET /api/stage-revisions/42/`,
+  `GET /api/trading-days/2026-02-01/operational/official/`, and
+  `GET /api/trading-days/2026-02-01/operational/history/` provide raw facts,
+  official facts and revision history. Use `financial` for the other stage.
+  `GET /api/stage-evidence/5/` streams authorized evidence as an attachment.
+  `DELETE /api/stage-evidence/5/` explicitly removes evidence only from a
+  draft owned by the requester; submitted evidence cannot be deleted.
+  Cross-station access returns 404.
+
+Readings expose `opening`, `opening_source` (previous stage reading ID),
+`legacy_tank_reading`, `verified_opening`, `opening_gap`, `opening_is_current`
+and the historical pump-to-tank `mapping`. Null opening means missing, not
+zero. An intervening missing calendar date sets `opening_gap`; a historical
+correction retains the original inherited opening but sets
+`opening_is_current` false. Initial openings are accepted only from the owner's
+verified records. Legacy pump-level readings are never converted into nozzle
+readings. The calculation status is `unavailable` because the new reconciliation
+engines are deferred, and stage facts remain retrievable.
+
+Equipment activation history did not exist in legacy data. Dated snapshots are
+recorded on equipment changes and, where absent, on first submission for the
+current Lagos date. When no snapshot applies to a historical date, submission returns 400 and the
+draft and evidence remain intact. The owner must attest the actual applicable
+equipment for that specific date using the endpoint below; the attestation is
+not extrapolated to other dates. Empty lists mean the owner verified no such
+equipment existed. Known equipment requires one reading and accessible photograph
+for each item.
+
+The official legacy reports now count a date with any submitted stage once and
+mark its calculation unavailable, superseding any legacy total on that date.
+Their completeness metadata therefore remains authoritative; stage calculations
+are never silently added as zero. Legacy combined records remain independently
+retrievable. All legacy submission writes are disabled. These additions require
+frontend adaptation; the existing report-envelope change remains documented above.
+
+**Historical equipment attestation:** an owner posts to
+`/api/trading-days/2026-02-01/equipment-resolution/`:
+
+```json
+{"nozzle_ids":[12],"tank_ids":[7],"reason":"Verified against the dated equipment register"}
+```
+
+The date must be in the past and IDs must belong to the station. A correction
+before operational submission must include `expected_revision` equal to the
+latest attestation ID; earlier attestations remain available through GET at the
+same URL. A submitted operational stage locks the attestation for that date.
+The stage exposes `equipment_resolution` and the audit actor, time, reason and
+superseded record are available in the attestation history. No historical
+configuration is automatically created.
+
+**Legacy lineage:** for the first stage on a date with a submitted legacy entry,
+include `{"legacy_entry":123,"reason":"Correct historical financial facts"}`
+in draft creation. Each replacement stage separately references that legacy
+record. `GET /trading-days/{date}/` exposes `legacy_entry` and a `legacy_source`
+for an unreplaced stage, allowing its original facts and evidence to remain
+retrievable. A subsequent correction uses `expected_official_revision` and a
+reason. For older stages created before lineage existed, the API exposes
+`legacy_lineage_unresolved`; a new correction must explicitly supply the legacy
+ID and reason, without changing the original stage.
+
+**Draft handover:** an owner posts to `/api/stage-revisions/42/handover/`:
+
+```json
+{"manager":17,"reason":"Covering an absent manager","expected_version":2,"idempotency_key":"fd7ea5d4-3188-4ba3-8e4a-00d27894aacd"}
+```
+
+The target must be an active manager in the same station. Handover preserves
+all draft facts and evidence, records actor, previous and new manager, reason
+and time, and increments the version. Stale writes and the previous manager's
+edits are rejected. A retry with the same key and payload returns the same
+handover; changing its actor, target or reason returns 400. History appears in
+the stage detail. No submitted revision can be handed over.
+
+For a two-stage date, an unavailable calculation entry in report completeness
+contains `stage_revisions`, mapping each submitted stage to its latest revision ID; a revision flagged for review is not official. This allows the owner to retrieve the underlying facts directly.
+
+Pre-existing operational revisions submitted before equipment applicability was
+verified and stages that predate an explicit legacy link are exposed as
+`incomplete` with an `incomplete_revision` ID. They
+remain retrievable in history and included as unavailable in report completeness,
+but cannot supply official readings. The owner attests the historical equipment
+and a manager creates a correction referencing that revision and a reason.
