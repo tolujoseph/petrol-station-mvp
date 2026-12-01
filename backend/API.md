@@ -1,3 +1,7 @@
+# Legacy API documentation
+
+For the authoritative Milestone 1 API contract, transition status and limitations, see [MILESTONE_1.md](MILESTONE_1.md). The legacy reconciliation behavior described below has not yet been upgraded to the confirmed business rules.
+
 # Petrol Station Backend API
 
 ## 1. Overview
@@ -32,7 +36,7 @@ A user without an assigned station cannot use the protected Manager or Owner end
 
 ### GET `/station/settings/products/`
 
-**Purpose:** Retrieve all effective-dated product selling-price and landing-cost settings for the authenticated user's station.
+**Purpose:** Retrieve the effective combined price timeline resolved from both legacy and independent records. Use `?history=raw` to inspect unchanged legacy records; see MILESTONE_1.md for invalid-value handling.
 
 **Access:** Authenticated Manager or Owner assigned to a station.
 
@@ -77,17 +81,17 @@ Example request:
 }
 ```
 
-`physical_tolerance` controls physical pump-versus-tank reconciliation. `adjustment_tolerance` is stored separately; its validation semantics are not applied until the business rule is confirmed. The API does not allow editing or deleting an existing settings version.
+`physical_tolerance` controls physical pump-versus-tank reconciliation. `adjustment_tolerance` is stored separately; its legacy validation semantics are not applied by the old calculation; the confirmed product-specific rules are documented in MILESTONE_1.md. The API does not allow editing or deleting an existing settings version.
 
 ### GET `/daily-entries/`
 
-**Purpose:** List the authenticated manager's saved, resumable drafts for their station. Submitted entries are not included.
+**Purpose:** Managers list their own resumable drafts. Owners list their station's captured drafts and submissions with calculation status.
 
 **Access:** Authenticated Manager assigned to a station.
 
 ### POST `/daily-entries/`
 
-**Purpose:** Create a draft containing a station's daily readings and financial transactions. Drafts can later be retrieved and updated. After uploading evidence photos for every selected pump and tank reading, call `POST /daily-entries/{entry_id}/finalise/` to calculate and persist the reconciliation result.
+**Purpose:** Create a draft containing a station's daily readings and financial transactions. Drafts can later be retrieved and updated. After any evidence upload, call `POST /daily-entries/{entry_id}/finalise/` to record the submission and attempt calculation. Mandatory photographs belong to the replacement Milestone 2 workflow.
 
 **Access:** Authenticated Manager assigned to a station.
 
@@ -135,11 +139,11 @@ The IDs shown for the pump and tank are examples; use IDs returned by your backe
 
 #### Draft lifecycle endpoints
 
-- `GET /daily-entries/{entry_id}/`: retrieve a manager-owned draft, including readings, transaction rows, notes and evidence counts.
+- `GET /daily-entries/{entry_id}/`: retrieve captured station facts, calculation status, readings, transaction rows, notes and evidence IDs/URLs. Managers see their own entries; owners see all entries of their station.
 - `PATCH /daily-entries/{entry_id}/`: update a draft. Existing reading records are updated in place for equipment that remains selected, preserving its uploaded evidence. Removing equipment removes its reading and evidence.
 - `DELETE /daily-entries/{entry_id}/`: permanently discard a draft and associated records. The frontend must require explicit confirmation before calling this endpoint.
 
-Only the manager who created a draft can retrieve, update or discard it. Entries from another manager or station are not exposed. Submitted entries cannot be edited or deleted through the draft endpoint.
+Only the creating manager can update or discard a draft. Owners can read station entries and evidence, including drafts. Cross-station entries are not exposed. Submitted entries cannot be edited or deleted through the draft endpoint.
 
 #### Transaction types
 
@@ -160,11 +164,11 @@ The response contains the new draft ID, status, date, notes and reading IDs. Rec
 
 ### POST `/daily-entries/{entry_id}/finalise/`
 
-**Purpose:** Validate evidence, calculate reconciliation and persist the official result atomically.
+**Purpose:** Preserve submitted facts and attempt reconciliation. A calculation failure does not undo the submission.
 
 **Access:** The manager who created the draft, assigned to the same station.
 
-On success, the response includes the entry ID, `submitted` status and a confirmation message. If any required evidence is missing or calculation fails, the entry remains a draft and no partial result is saved.
+The response includes `submitted`, `calculation_status` and `calculation_reason`. On calculation failure it remains submitted with status `unavailable`; no partial result is retained. The owner may use `POST /daily-entries/{id}/retry-calculation/` after dependencies are resolved. Legacy evidence remains optional until Milestone 2.
 
 A saved daily result contains fields such as:
 
@@ -187,69 +191,50 @@ The `station` and `manager` are derived from the authenticated user, not from th
 
 #### Validation and errors
 
-- `400 Bad Request`: Invalid fields, negative amounts, duplicate readings, readings for another station, missing evidence during finalisation, invalid settings, or a duplicate effective date.
+- `400 Bad Request`: Invalid fields, negative amounts, duplicate readings, readings for another station, invalid settings, or a duplicate effective date.
 - `403 Forbidden`: The user lacks the required Manager role or station assignment.
 - `401 Unauthorized`: The request is not authenticated.
 - `500 Internal Server Error`: An unexpected calculation failure prevents the submission from completing.
 
 Failed submissions should not leave partial daily-entry records behind.
 
-### GET `/reports/daily-results/`
+### GET `/reports/daily-results/` and `/reports/discrepancies/`
 
-**Purpose:** Retrieve saved daily reconciliation results.
+Both station-scoped endpoints return an object with `results` and `completeness`. This is a **breaking change** from the previous ungrouped JSON array. The existing frontend History view expects an array and must be updated by the frontend developer before these APIs are used in the UI; until then it can incorrectly display “No submitted entries.” No frontend files were changed here.
 
-**Access:** Authenticated user.
-
-#### Successful response
-
-HTTP `200 OK`
-
-Returns a JSON array of daily results belonging to the authenticated user's station.
-
-Example:
+Example for `/reports/daily-results/?start_date=2026-02-01&end_date=2026-02-03&group_by=month` (figures abbreviated):
 
 ```json
-[
-  {
-    "id": 1,
-    "station": "Test Station",
-    "entry_date": "2026-10-09",
-    "pump_volume": "100.00",
-    "tank_movement": "100.00",
-    "physical_difference": "0.00",
-    "expected_revenue": "156.38",
-    "actual_sales": "156.00",
-    "financial_difference": "0.38",
-    "fuel_cost": "100.00",
-    "gross_profit": "56.38",
-    "expenses": "0.00",
-    "net_profit": "56.38",
-    "calculated_at": "2026-10-09T10:00:00Z"
-  }
-]
+{
+  "group_by": "month",
+  "results": [{
+    "period": "2026-02", "entry_count": 1, "pump_volume": "10.00",
+    "completeness": {"submitted_trading_days": 2, "available_calculation_days": 1,
+      "unavailable_calculation_days": 1,
+      "unavailable_calculations": [{"entry_id": 1, "date": "2026-02-01", "status": "unavailable", "reason": "No opening reading"}],
+      "calendar_dates_without_submissions_count": 1,
+      "calendar_dates_without_submissions": ["2026-02-03"], "missing_dates_truncated": false,
+      "missing_submission_scope": "calendar_dates_not_confirmed_trading_days", "totals_complete": false}
+  }],
+  "completeness": {"submitted_trading_days": 2, "available_calculation_days": 1,
+    "unavailable_calculation_days": 1,
+    "unavailable_calculations": [{"entry_id": 1, "date": "2026-02-01", "status": "unavailable", "reason": "No opening reading"}],
+    "calendar_dates_without_submissions_count": 1, "calendar_dates_without_submissions": ["2026-02-03"],
+    "missing_dates_truncated": false, "missing_submission_scope": "calendar_dates_not_confirmed_trading_days", "totals_complete": false}
+}
 ```
 
-The figures are illustrative, not live data. Decimal values are returned as strings to preserve precision.
+`results` includes available official calculations only. Aggregates are explicitly partial when their completeness is false; grouped periods with submissions but no available calculations have `entry_count: 0` and null metrics, not zero. `group_by=day|month|year` adds per-period completeness. The discrepancy endpoint uses the same completeness assessment before filtering to nonzero discrepancies: an empty result list is not proof of a clean station when calculations are unavailable.
 
-### GET `/reports/discrepancies/`
+For an explicit `date`, or a range containing both `start_date` and `end_date`, calendar dates without submissions are counted separately from submitted dates with unavailable/pending calculations. The station trading calendar is not confirmed, so an absent calendar date does not itself prove that a required trading-day submission was missed. At most 366 missing dates are listed; the total count remains accurate and `missing_dates_truncated` signals truncation. For an open-ended or omitted range, missing-date count and list are null and `missing_submission_scope` is `unknown_unbounded_range`. `totals_complete` is false when any unavailable calculation or absent bounded calendar date exists, true only for a bounded range with neither, and null when missing dates cannot be assessed and no known incomplete calculation exists.
 
-**Purpose:** Retrieve daily results with non-zero physical or financial differences.
-
-**Access:** Authenticated user assigned to a station; results are limited to that user's station.
-
-#### Successful response
-
-HTTP `200 OK`
-
-Returns a JSON array containing discrepancy records for the Owner's station only.
-
-A physical discrepancy exists when the pump volume differs from the tank movement. A financial discrepancy exists when expected revenue differs from recorded sales.
+Historical submissions can invalidate later calculations. Their original `DailyResult` rows remain stored; `GET /daily-entries/{id}/` exposes them under `calculation_record`, with `is_current: false` and the invalidation reason. The records are excluded from reports until the later recalculation workflow is implemented. Migration 0022 conservatively marks existing results unavailable when an earlier-dated submission was made after their calculation timestamp.
 
 ## 4. Business rules
 
 ### Pump volume
 
-Pump volume is calculated from the current closing meter reading minus the previous closing meter reading for that pump. Only the latest successfully submitted entry for an earlier station date can provide the previous reading; drafts and superseded submissions are ignored. If there is no earlier official reading, the first closing reading establishes the baseline and calculated movement is zero.
+Pump volume is calculated from the current closing meter reading minus the previous closing meter reading for that pump. Only the latest successfully submitted entry for an earlier station date can provide the previous reading; drafts and superseded submissions are ignored. If there is no earlier official reading, the submitted first closing reading becomes the next day’s baseline and its own movement is unavailable, not zero.
 
 ### Tank movement
 
@@ -257,7 +242,7 @@ Tank movement is calculated using the previous tank closing reading, recorded de
 
 ### Expected revenue
 
-Adjustment = (tank movement / adjustment divisor) × adjustment factor. Expected sales volume = tank movement + adjustment. Expected revenue = expected sales volume × applicable selling price. This adjustment affects expected sales volume and revenue only; it never changes raw pump readings or tank movement. The spreadsheet-derived divisor (20) and factor (0.85) are preserved as settings. The adjustment tolerance (±0.05) is stored separately from the configurable physical tolerance and is not used as a validation rule until its meaning is confirmed.
+Adjustment = (tank movement / adjustment divisor) × adjustment factor. Expected sales volume = tank movement + adjustment. Expected revenue = expected sales volume × applicable selling price. This adjustment affects expected sales volume and revenue only; it never changes raw pump readings or tank movement. The spreadsheet-derived divisor (20) and factor (0.85) are preserved as settings. The legacy adjustment tolerance is not applied by this calculation. The confirmed product-specific tolerance uses a decimal fraction of 0.0005 and will be integrated in the upgraded reconciliation engine.
 
 ### Actual sales
 
@@ -285,4 +270,4 @@ Product pricing, landing costs and reconciliation settings are selected accordin
 
 ## 6. Current scope
 
-This API currently supports daily submissions and saved reconciliation reports. It does not yet document endpoints for creating stations, pumps, tanks, deliveries or configuration settings. Those resources are managed separately at this stage.
+This document covers the legacy daily submission and reporting APIs. Equipment, opening readings, independent prices and product-specific settings are documented in MILESTONE_1.md; their integration with the new submission and reconciliation workflows remains outstanding.

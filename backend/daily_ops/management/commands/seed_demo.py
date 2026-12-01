@@ -117,7 +117,7 @@ class Command(BaseCommand):
             done = client.post(f"/api/daily-entries/{entry_id}/finalise/", **host)
             if done.status_code != 200:
                 raise RuntimeError(f"Could not finalise demo entry for {entry_date}: {done.content.decode()}")
-            return DailyResult.objects.get(daily_entry_id=entry_id)
+            return DailyResult.objects.filter(daily_entry_id=entry_id).first()
 
         # Day zero establishes the baseline readings.
         start = date.today() - timedelta(days=days + 1)
@@ -138,6 +138,8 @@ class Command(BaseCommand):
             variance_day = offset % 5 == 3
             # First pass learns the expected revenue; the second becomes the official entry.
             probe = submit(entry_date, pump_totals, tank_levels, None)
+            if probe is None:
+                raise RuntimeError(f'No calculation available for demo entry {entry_date}.')
             sales = probe.expected_revenue * (Decimal("0.97") if variance_day else Decimal(1))
             submit(entry_date, pump_totals, tank_levels, sales.quantize(Decimal("0.01")))
 

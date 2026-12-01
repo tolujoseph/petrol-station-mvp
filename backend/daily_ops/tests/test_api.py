@@ -145,7 +145,7 @@ class DailyEntryTransactionTests(TestCase):
             effective_from="2026-01-01",
         )
 
-    def test_failed_submission_rolls_back_all_records(self):
+    def test_failed_calculation_preserves_submitted_facts(self):
         payload = {
             "entry_date": "2026-10-09",
             "pump_readings": [
@@ -205,11 +205,12 @@ class DailyEntryTransactionTests(TestCase):
                 format="json",
             )
 
-        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['calculation_status'], 'unavailable')
 
         entry.refresh_from_db()
-        self.assertEqual(entry.status, DailyEntry.Status.DRAFT)
-        self.assertIsNone(entry.submitted_at)
+        self.assertEqual(entry.status, DailyEntry.Status.SUBMITTED)
+        self.assertIsNotNone(entry.submitted_at)
 
         self.assertEqual(DailyEntry.objects.count(), 1)
         self.assertEqual(PumpReading.objects.count(), 1)
@@ -219,6 +220,9 @@ class DailyEntryTransactionTests(TestCase):
 
 
     def test_submission_succeeds_without_evidence_photos(self):
+        previous = DailyEntry.objects.create(station=self.station, manager=self.manager, entry_date='2026-10-09', status=DailyEntry.Status.SUBMITTED, submitted_at=timezone.now())
+        PumpReading.objects.create(daily_entry=previous, pump=self.pump, closing_reading='1100')
+        TankReading.objects.create(daily_entry=previous, tank=self.tank, closing_reading='4900')
         payload = {
             "entry_date": "2026-10-10",
             "pump_readings": [
@@ -322,6 +326,7 @@ class StationDataIsolationTests(TestCase):
             entry_date=entry_date,
             status=DailyEntry.Status.SUBMITTED,
             submitted_at=timezone.now(),
+            calculation_status=DailyEntry.CalculationStatus.AVAILABLE,
         )
 
         result_values = {
@@ -409,7 +414,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
 
     def test_discrepancy_report_only_includes_owners_station(self):
@@ -418,7 +423,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/discrepancies/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
 
     def test_latest_official_submission_is_returned(self):
@@ -440,7 +445,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [newer_result.id])
 
     def test_newer_draft_does_not_replace_official_submission(self):
@@ -456,7 +461,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
         self.assertFalse(
             DailyResult.objects.filter(daily_entry=draft).exists()
@@ -517,7 +522,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertEqual(
             returned_ids,
             {inside_start.id, inside_end.id},
@@ -543,7 +548,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertIn(included.id, returned_ids)
         self.assertNotIn(excluded.id, returned_ids)
         self.assertNotIn(self.result_a.id, returned_ids)
@@ -568,7 +573,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertIn(included.id, returned_ids)
         self.assertNotIn(excluded.id, returned_ids)
 
@@ -595,7 +600,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [included.id])
 
     def test_invalid_report_dates_return_400(self):

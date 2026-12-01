@@ -1,9 +1,12 @@
 
 import uuid
+from decimal import Decimal
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator, MaxValueValidator
 from django.contrib.auth.models import AbstractUser
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 
 
@@ -47,11 +50,37 @@ class Pump(models.Model):
         Station, on_delete=models.CASCADE, related_name="pumps"
     )
     label = models.CharField(max_length=100)
+    identifier = models.CharField(max_length=100, null=True, blank=True)
     product_type = models.CharField(max_length=10, choices=ProductType.choices)
     active = models.BooleanField(default=True)
+    tank = models.ForeignKey('Tank', null=True, blank=True, on_delete=models.PROTECT, related_name='pumps')
+
+    def clean(self):
+        super().clean()
+        if self.tank_id and (self.tank.station_id != self.station_id or self.tank.product_type != self.product_type):
+            raise ValidationError({'tank': 'Tank must belong to the same station and product.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        if self.pk:
+            old = type(self).objects.get(pk=self.pk)
+            if old.station_id != self.station_id or old.product_type != self.product_type or old.label != self.label:
+                raise ValidationError('Pump station, product and label cannot be changed.')
+            if old.tank_id != self.tank_id and not getattr(self, '_mapping_authorized', False):
+                raise ValidationError('Pump mappings must be changed through the equipment service.')
+        elif self.tank_id and not getattr(self, '_mapping_authorized', False):
+            raise ValidationError('Pump mappings must be created through the equipment service.')
+        if self.active and self.tank_id and not self.tank.active:
+            raise ValidationError({'tank': 'An active pump requires an active tank.'})
+        with transaction.atomic():
+            result = super().save(*args, **kwargs)
+            if not self.active:
+                self.nozzles.update(active=False)
+        return result
 
     class Meta:
         ordering = ["label"]
+        constraints = [models.UniqueConstraint(fields=['station', 'identifier'], name='unique_pump_identifier_station')]
 
     def __str__(self):
         return f"{self.station.name} - {self.label}"
@@ -66,20 +95,136 @@ class Tank(models.Model):
         Station, on_delete=models.CASCADE, related_name="tanks"
     )
     label = models.CharField(max_length=100)
+    identifier = models.CharField(max_length=100, null=True, blank=True)
     product_type = models.CharField(max_length=10, choices=ProductType.choices)
     active = models.BooleanField(default=True)
+    capacity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(Decimal('0'))])
+    low_stock_threshold = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(Decimal('0'))])
+
+    def clean(self):
+        super().clean()
+        capacity = Decimal(str(self.capacity)) if self.capacity is not None else None
+        threshold = Decimal(str(self.low_stock_threshold)) if self.low_stock_threshold is not None else None
+        if capacity is not None and capacity < 0:
+            raise ValidationError({'capacity': 'Capacity cannot be negative.'})
+        if threshold is not None and threshold < 0:
+            raise ValidationError({'low_stock_threshold': 'Threshold cannot be negative.'})
+        if capacity is not None and threshold is not None and threshold > capacity:
+            raise ValidationError({'low_stock_threshold': 'Threshold cannot exceed capacity.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        if self.pk:
+            old = type(self).objects.get(pk=self.pk)
+            if old.station_id != self.station_id or old.product_type != self.product_type or old.label != self.label:
+                raise ValidationError('Tank station, product and label cannot be changed.')
+        with transaction.atomic():
+            result = super().save(*args, **kwargs)
+            if not self.active:
+                Nozzle.objects.filter(pump__tank=self).update(active=False)
+                self.pumps.update(active=False)
+        return result
 
     class Meta:
         ordering = ["label"]
+        constraints = [models.UniqueConstraint(fields=['station', 'identifier'], name='unique_tank_identifier_station'), models.CheckConstraint(condition=(Q(capacity__isnull=True) | Q(capacity__gte=0)) & (Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__gte=0)) & (Q(capacity__isnull=True) | Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__lte=models.F('capacity'))), name='tank_valid_capacity_threshold')]
 
     def __str__(self):
         return f"{self.station.name} - {self.label}"
+
+
+class Nozzle(models.Model):
+    pump = models.ForeignKey(Pump, on_delete=models.PROTECT, related_name='nozzles')
+    label = models.CharField(max_length=100)
+    active = models.BooleanField(default=True)
+
+    def save(self, *args, **kwargs):
+        if self.active and not self.pump.active:
+            raise ValidationError({'pump': 'An active nozzle requires an active pump.'})
+        if self.pk:
+            old = type(self).objects.get(pk=self.pk)
+            if old.pump_id != self.pump_id or old.label != self.label:
+                raise ValidationError('Nozzle pump and label cannot be changed.')
+        return super().save(*args, **kwargs)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['pump', 'label'], name='unique_nozzle_label_per_pump')]
+
+
+class PumpTankMapping(models.Model):
+    pump = models.ForeignKey(Pump, on_delete=models.PROTECT, related_name='mapping_history')
+    tank = models.ForeignKey(Tank, on_delete=models.PROTECT, related_name='mapping_history')
+    effective_from = models.DateField()
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    is_current = models.BooleanField(default=True)
+    reason = models.TextField(blank=True)
+    supersedes = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='revisions')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['pump', 'effective_from'], condition=Q(is_current=True), name='unique_current_pump_mapping_date')]
+
+
+class VerifiedOpening(models.Model):
+    tank = models.ForeignKey(Tank, null=True, blank=True, on_delete=models.PROTECT, related_name='verified_openings')
+    nozzle = models.ForeignKey(Nozzle, null=True, blank=True, on_delete=models.PROTECT, related_name='verified_openings')
+    trading_date = models.DateField()
+    reading = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(Decimal('0'))])
+    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    verified_at = models.DateTimeField(auto_now_add=True)
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=(Q(tank__isnull=False, nozzle__isnull=True) | Q(tank__isnull=True, nozzle__isnull=False)), name='opening_exactly_one_equipment'),
+            models.CheckConstraint(condition=Q(reading__gte=0), name='opening_nonnegative'),
+        ]
+
+
+class ProductPrice(models.Model):
+    class Kind(models.TextChoices):
+        SELLING = 'selling', 'Selling price'
+        LANDING = 'landing', 'Landing cost'
+
+    station = models.ForeignKey(Station, on_delete=models.PROTECT, related_name='prices')
+    product_type = models.CharField(max_length=10, choices=Pump.ProductType.choices)
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0'))])
+    effective_from = models.DateField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    is_current = models.BooleanField(default=True)
+    supersedes = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='revisions')
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['station', 'product_type', 'kind', 'effective_from'], condition=Q(is_current=True), name='unique_current_price_effective_date'), models.CheckConstraint(condition=Q(amount__gte=0), name='price_nonnegative')]
+
+
+class ProductReconciliationSettings(models.Model):
+    station = models.ForeignKey(Station, on_delete=models.PROTECT, related_name='product_reconciliation_settings')
+    product_type = models.CharField(max_length=10, choices=Pump.ProductType.choices)
+    effective_from = models.DateField()
+    calibration_rate = models.DecimalField(max_digits=7, decimal_places=6, default=Decimal('0.0425'), validators=[MinValueValidator(Decimal('0')), MaxValueValidator(Decimal('1'))])
+    calibration_tolerance = models.DecimalField(max_digits=7, decimal_places=6, default=Decimal('0.0005'), validators=[MinValueValidator(Decimal('0')), MaxValueValidator(Decimal('1'))])
+    physical_tolerance = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal('1'), validators=[MinValueValidator(Decimal('0'))])
+    financial_tolerance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('1000'), validators=[MinValueValidator(Decimal('0'))])
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['station', 'product_type', 'effective_from'], name='unique_product_reconciliation_date'), models.CheckConstraint(condition=Q(calibration_rate__gte=0, calibration_rate__lte=1, calibration_tolerance__gte=0, calibration_tolerance__lte=1, physical_tolerance__gte=0, financial_tolerance__gte=0), name='product_reconciliation_valid_values')]
 
 
 class DailyEntry(models.Model):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
         SUBMITTED = "submitted", "Submitted"
+
+    class CalculationStatus(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        AVAILABLE = 'available', 'Available'
+        UNAVAILABLE = 'unavailable', 'Unavailable'
 
     station = models.ForeignKey(
         Station, on_delete=models.CASCADE, related_name="daily_entries"
@@ -91,10 +236,13 @@ class DailyEntry(models.Model):
     )
     entry_date = models.DateField()
     idempotency_key = models.UUIDField(null=True, blank=True, editable=False)
+    request_fingerprint = models.CharField(max_length=64, null=True, blank=True, editable=False)
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.DRAFT
     )
     submitted_at = models.DateTimeField(null=True, blank=True)
+    calculation_status = models.CharField(max_length=20, choices=CalculationStatus.choices, default=CalculationStatus.PENDING)
+    calculation_reason = models.TextField(blank=True)
     notes = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 

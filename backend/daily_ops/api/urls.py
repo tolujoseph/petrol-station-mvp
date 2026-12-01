@@ -1,5 +1,6 @@
 
 from django.urls import path
+from .foundation import EquipmentView, MappingHistoryView, OpeningView, PriceView, ProductReconciliationView
 
 from .views import (
     CsrfTokenView,
@@ -10,6 +11,7 @@ from .views import (
     DiscrepancyReportView,
     EvidenceImageView,
     FinaliseDailyEntryView,
+    RetryCalculationView,
     PumpEvidenceUploadView,
     StationEquipmentView,
     StationProductSettingsView,
@@ -18,6 +20,12 @@ from .views import (
 )
 
 urlpatterns = [
+    path('station/equipment/pumps/<int:pump_id>/mappings/', MappingHistoryView.as_view()),
+    path('station/equipment/<str:kind>/', EquipmentView.as_view()),
+    path('station/equipment/<str:kind>/<int:pk>/', EquipmentView.as_view()),
+    path('station/openings/', OpeningView.as_view()),
+    path('station/prices/', PriceView.as_view()),
+    path('station/product-reconciliation/', ProductReconciliationView.as_view()),
     # Authentication and CSRF
     path(
         "auth/me/",
@@ -65,6 +73,7 @@ urlpatterns = [
         FinaliseDailyEntryView.as_view(),
         name="daily-entry-finalise",
     ),
+    path('daily-entries/<int:entry_id>/retry-calculation/', RetryCalculationView.as_view()),
 
     # Reading evidence uploads
     path(
