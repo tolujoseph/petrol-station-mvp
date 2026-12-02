@@ -61,7 +61,8 @@ class StageMigrationTests(TransactionTestCase):
     target = [('daily_ops', '0029_stagerevision_needs_legacy_review')]
 
     def tearDown(self):
-        MigrationExecutor(connection).migrate(self.target)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
         super().tearDown()
 
     def test_additive_migration_preserves_legacy_submission_and_result(self):
@@ -131,7 +132,8 @@ class ExistingLegacyLineageMigrationTests(TransactionTestCase):
     new = [('daily_ops', '0029_stagerevision_needs_legacy_review')]
 
     def tearDown(self):
-        MigrationExecutor(connection).migrate(self.new)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
         super().tearDown()
 
     def test_unlinked_legacy_stage_is_flagged_without_modifying_either_record(self):

@@ -137,8 +137,8 @@ class StageAPITests(TestCase):
         self.assertTrue(b['replayed'])
         self.assertEqual(StageEvidence.objects.count(), 1)
         with patch('django.core.files.storage.filesystem.FileSystemStorage._save', side_effect=OSError('disk failure')):
-            with self.assertRaises(OSError):
-                self.upload(rev, rev['readings'][0]['id'])
+            response = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][0]['id']), 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
+            self.assertEqual(response.status_code, 503)
         self.assertEqual(StageEvidence.objects.count(), 1)
 
     def test_multiple_deliveries_and_classifications_are_preserved(self):
@@ -417,7 +417,7 @@ class StageAPITests(TestCase):
             self.upload(rev, reading['id'])
         with patch('django.core.files.storage.filesystem.FileSystemStorage.exists', return_value=False):
             response = self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json')
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 409)
         self.assertEqual(StageRevision.objects.get(pk=rev['id']).status, 'draft')
         self.assertEqual(StageEvidence.objects.filter(revision_id=rev['id']).count(), 2)
 

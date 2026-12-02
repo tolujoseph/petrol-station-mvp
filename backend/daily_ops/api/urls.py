@@ -1,7 +1,8 @@
 
 from django.urls import path
+from .physical import PhysicalView, InventoryView, CapacityAttestationView, ThresholdAttestationView
 from .foundation import EquipmentView, MappingHistoryView, OpeningView, PriceView, ProductReconciliationView
-from .stages import TradingDayView, DraftCreateView, RevisionView, SubmissionView, RevisionHistoryView, EvidenceView, EvidenceDownloadView, OfficialView, HistoricalEquipmentView, DraftHandoverView
+from .stages import TradingDayView, DraftCreateView, RevisionView, SubmissionView, RevisionHistoryView, EvidenceView, EvidenceDownloadView, EvidenceRecoveryView, OfficialView, HistoricalEquipmentView, DraftHandoverView
 
 from .views import (
     CsrfTokenView,
@@ -21,6 +22,10 @@ from .views import (
 )
 
 urlpatterns = [
+    path('trading-days/<str:trading_date>/physical/', PhysicalView.as_view()),
+    path('station/inventory/', InventoryView.as_view()),
+    path('station/equipment/tanks/<int:tank_id>/capacity-attestations/', CapacityAttestationView.as_view()),
+    path('station/equipment/tanks/<int:tank_id>/threshold-attestations/', ThresholdAttestationView.as_view()),
     path('trading-days/<str:trading_date>/equipment-resolution/', HistoricalEquipmentView.as_view()),
     path('stage-revisions/<int:revision_id>/handover/', DraftHandoverView.as_view()),
     path('trading-days/<str:trading_date>/', TradingDayView.as_view()),
@@ -31,6 +36,7 @@ urlpatterns = [
     path('stage-revisions/<int:revision_id>/submit/', SubmissionView.as_view()),
     path('stage-revisions/<int:revision_id>/evidence/', EvidenceView.as_view()),
     path('stage-evidence/<int:evidence_id>/', EvidenceDownloadView.as_view()),
+    path('stage-evidence/<int:evidence_id>/recover/', EvidenceRecoveryView.as_view()),
     path('station/equipment/pumps/<int:pump_id>/mappings/', MappingHistoryView.as_view()),
     path('station/equipment/<str:kind>/', EquipmentView.as_view()),
     path('station/equipment/<str:kind>/<int:pk>/', EquipmentView.as_view()),

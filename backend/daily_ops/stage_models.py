@@ -136,6 +136,8 @@ class EquipmentSnapshot(models.Model):
     recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     nozzle_ids = models.JSONField(default=list)
     tank_ids = models.JSONField(default=list)
+    tank_capacities = models.JSONField(null=True, default=None)
+    tank_thresholds = models.JSONField(null=True, default=None)
 
 
 class HistoricalEquipmentResolution(models.Model):
@@ -160,3 +162,12 @@ class DraftHandover(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['revision', 'request_key'], name='unique_draft_handover_key')]
+
+
+class EvidenceRecovery(models.Model):
+    """Append-only audit of a verified evidence recovery or recovery retry."""
+    evidence = models.ForeignKey(StageEvidence, on_delete=models.PROTECT, related_name='recoveries')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    action = models.CharField(max_length=24, choices=[('restored', 'Restored'), ('verified_existing', 'Verified existing')])
+    storage_name = models.CharField(max_length=500, blank=True)

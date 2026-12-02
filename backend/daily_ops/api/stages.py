@@ -9,12 +9,12 @@ from django.db.models import F
 from django.http import FileResponse, Http404
 from django.utils import timezone
 from rest_framework import serializers
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
+from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, EvidenceRecovery, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
                       StageFinancialFact, StageMovement, StageReading, StageRevision, Tank, TradingDay, User)
 from ..services.stage_deadlines import is_late, submission_deadline
 from ..services.stages import official_revisions, opening_for, invalidate_after_revision, capture_equipment_snapshot
@@ -311,8 +311,20 @@ class SubmissionView(APIView):
                     raise ValidationError({'readings': 'A reading refers to equipment not active in the dated configuration.'})
                 for row in rows:
                     photos = list(row.evidence.all())
-                    if not photos or not any(photo.file.storage.exists(photo.file.name) for photo in photos):
-                        raise ValidationError({'evidence': 'Each reading requires an accessible photograph.'})
+                    verified = False
+                    failure = None
+                    for photo in photos:
+                        try:
+                            verify_stored_evidence(photo)
+                            verified = True
+                            break
+                        except (EvidenceMissing, EvidenceConflict) as exc:
+                            failure = exc
+                            continue
+                    if not verified:
+                        if failure:
+                            raise failure
+                        raise ValidationError({'evidence': 'Each reading requires an accessible, unaltered photograph.'})
                 for row in rows:
                     opening_for(row)
             else:
@@ -320,6 +332,10 @@ class SubmissionView(APIView):
                 for name in ('gross_cash_sales', 'actual_remaining_cash'):
                     if name not in types:
                         raise ValidationError({'financial_facts': f'At least one {name} is required.'})
+            # Every attached fact must remain retrievable, including optional
+            # delivery, financial and general evidence.
+            for evidence in rev.evidence.all():
+                verify_stored_evidence(evidence)
             rev.status = 'submitted'
             rev.submitted_at = timezone.now()
             rev.submitted_by = request.user
@@ -347,6 +363,63 @@ class RevisionHistoryView(APIView):
             raise Http404
         rows = StageRevision.objects.filter(day__station=station, day__trading_date=query_date(trading_date), stage=stage).select_related('day').order_by('-created_at', '-id')
         return Response([detail(row) for row in rows])
+
+
+class EvidenceMissing(APIException):
+    status_code = 409
+    default_detail = 'Evidence file is missing. Restore it using the original matching file.'
+    default_code = 'evidence_missing'
+
+
+class EvidenceConflict(APIException):
+    status_code = 409
+    default_detail = 'Stored evidence does not match its original hash; it cannot be overwritten.'
+    default_code = 'evidence_conflict'
+
+
+class EvidenceStorageUnavailable(APIException):
+    status_code = 503
+    default_detail = 'Evidence storage is temporarily unavailable; retry later.'
+    default_code = 'evidence_storage_unavailable'
+
+
+def verify_evidence_file(storage, name, expected_hash, evidence_id):
+    """Return whether a named file exists and matches; storage errors are distinct."""
+    if not name:
+        return False
+    try:
+        if not storage.exists(name):
+            return False
+        digest = hashlib.sha256()
+        with storage.open(name, 'rb') as stored:
+            for chunk in iter(lambda: stored.read(65536), b''):
+                digest.update(chunk)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        logger.exception('Evidence storage verification failed for evidence %s', evidence_id)
+        raise EvidenceStorageUnavailable()
+    if digest.hexdigest() != expected_hash:
+        raise EvidenceConflict()
+    return True
+
+
+def verify_stored_evidence(evidence):
+    """Find verified original bytes without changing the submitted record."""
+    storage = evidence.file.storage
+    names = [evidence.file.name]
+    names.extend(evidence.recoveries.filter(action='restored').order_by('-id').values_list('storage_name', flat=True))
+    corrupt = False
+    for name in names:
+        try:
+            if verify_evidence_file(storage, name, evidence.sha256, evidence.pk):
+                return name
+        except EvidenceConflict:
+            corrupt = True
+    if corrupt:
+        raise EvidenceConflict()
+    raise EvidenceMissing()
+
 
 
 class EvidenceView(APIView):
@@ -391,6 +464,7 @@ class EvidenceView(APIView):
                 if existing:
                     if existing.sha256 != digest.hexdigest() or existing.reading_id != reading_id or existing.delivery_id != delivery_id or existing.financial_fact_id != financial_fact_id or existing.uploaded_by_id != request.user.id:
                         raise ValidationError({'idempotency_key': 'Key already used for different evidence.'})
+                    verify_stored_evidence(existing)
                     return Response({'id': existing.pk, 'replayed': True})
                 if reading_id and not rev.readings.filter(pk=reading_id).exists():
                     raise ValidationError({'reading': 'Reading must belong to this draft.'})
@@ -399,14 +473,98 @@ class EvidenceView(APIView):
                 if financial_fact_id and not rev.financial_facts.filter(pk=financial_fact_id).exists():
                     raise ValidationError({'financial_fact': 'Financial fact must belong to this draft.'})
                 evidence = StageEvidence(revision=rev, reading_id=reading_id, delivery_id=delivery_id, financial_fact_id=financial_fact_id, uploaded_by=request.user, request_key=key, sha256=digest.hexdigest())
-                evidence.file.save(image.name, image, save=False)
+                try:
+                    evidence.file.save(image.name, image, save=False)
+                except Exception:
+                    logger.exception('Evidence upload write failed')
+                    raise EvidenceStorageUnavailable()
                 saved_name = evidence.file.name
+                try:
+                    if not verify_evidence_file(evidence.file.storage, saved_name, digest.hexdigest(), None):
+                        raise EvidenceStorageUnavailable('Upload could not be verified; retry later.')
+                except EvidenceConflict:
+                    raise EvidenceStorageUnavailable('Upload could not be verified; retry later.')
                 evidence.save()
         except Exception:
             if saved_name:
-                evidence.file.storage.delete(saved_name)
+                try:
+                    evidence.file.storage.delete(saved_name)
+                except Exception:
+                    logger.exception('Could not clean up unrecorded upload')
             raise
         return Response({'id': evidence.pk, 'replayed': False}, status=201)
+
+
+class EvidenceRecoveryView(APIView):
+    """Restore identical bytes without changing a submitted evidence record."""
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request, evidence_id):
+        station = station_for(request.user)
+        evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
+        if evidence is None:
+            raise Http404
+        return Response(list(evidence.recoveries.order_by('id').values('id', 'actor_id', 'recorded_at', 'action')))
+
+    def post(self, request, evidence_id):
+        station = station_for(request.user)
+        image = request.FILES.get('image')
+        if not image:
+            raise ValidationError({'image': 'Provide the original file.'})
+        digest = hashlib.sha256()
+        for chunk in image.chunks():
+            digest.update(chunk)
+        image.seek(0)
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            evidence = StageEvidence.objects.select_related('revision').filter(pk=evidence_id, revision__day__station=station).first()
+            if evidence is None:
+                raise Http404
+            rev = evidence.revision
+            is_owner = request.user.role == User.Role.OWNER
+            is_draft_owner = rev.status == 'draft' and (rev.draft_owner_id or rev.created_by_id) == request.user.id
+            if not is_owner and not is_draft_owner:
+                raise Http404
+            if digest.hexdigest() != evidence.sha256:
+                raise EvidenceConflict('The supplied file does not match the original evidence hash.')
+            storage_name = ''
+            try:
+                verify_stored_evidence(evidence)
+                action = 'verified_existing'
+            except (EvidenceMissing, EvidenceConflict):
+                storage = evidence.file.storage
+                # A new unpredictable path avoids overwriting the original or
+                # any unrelated object, including on overwrite-enabled stores.
+                name = f'stage_evidence_recovery/{evidence.pk}/{uuid.uuid4().hex}'
+                try:
+                    storage_name = storage.save(name, image)
+                except Exception:
+                    logger.exception('Evidence recovery write failed for evidence %s', evidence.pk)
+                    raise EvidenceStorageUnavailable()
+                try:
+                    try:
+                        if not verify_evidence_file(storage, storage_name, evidence.sha256, evidence.pk):
+                            raise EvidenceStorageUnavailable('Recovery write could not be verified; retry later.')
+                    except EvidenceConflict:
+                        raise EvidenceStorageUnavailable('Recovery write could not be verified; retry later.')
+                except Exception:
+                    try:
+                        storage.delete(storage_name)
+                    except Exception:
+                        logger.exception('Could not clean up unverified recovery for evidence %s', evidence.pk)
+                    raise
+                action = 'restored'
+            try:
+                event = EvidenceRecovery.objects.create(evidence=evidence, actor=request.user, action=action, storage_name=storage_name)
+            except Exception:
+                if storage_name:
+                    try:
+                        evidence.file.storage.delete(storage_name)
+                    except Exception:
+                        logger.exception('Could not clean up unrecorded recovery for evidence %s', evidence.pk)
+                raise
+        return Response({'id': evidence.pk, 'recovered': action == 'restored', 'audit_id': event.pk})
 
 
 class EvidenceDownloadView(APIView):
@@ -417,7 +575,15 @@ class EvidenceDownloadView(APIView):
         evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
         if evidence is None:
             raise Http404
-        response = FileResponse(evidence.file.open('rb'), as_attachment=True)
+        name = verify_stored_evidence(evidence)
+        try:
+            stream = evidence.file.storage.open(name, 'rb')
+        except FileNotFoundError:
+            raise EvidenceMissing()
+        except Exception:
+            logger.exception('Evidence storage download failed for evidence %s', evidence.pk)
+            raise EvidenceStorageUnavailable()
+        response = FileResponse(stream, as_attachment=True, filename=evidence.file.name.rsplit('/', 1)[-1] or 'evidence')
         response['Cache-Control'] = 'private, no-store'
         response['X-Content-Type-Options'] = 'nosniff'
         return response
@@ -429,6 +595,8 @@ class EvidenceDownloadView(APIView):
             evidence = StageEvidence.objects.select_related('revision').filter(pk=evidence_id, revision__day__station=station).first()
             if evidence is None or evidence.revision.status != 'draft' or (evidence.revision.draft_owner_id or evidence.revision.created_by_id) != request.user.id:
                 raise Http404
+            if evidence.recoveries.exists():
+                raise EvidenceConflict('Evidence with recovery history cannot be deleted.')
             storage, name = evidence.file.storage, evidence.file.name
             evidence.delete()
             transaction.on_commit(lambda: storage.delete(name))

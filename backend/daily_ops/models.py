@@ -98,22 +98,27 @@ class Tank(models.Model):
     identifier = models.CharField(max_length=100, null=True, blank=True)
     product_type = models.CharField(max_length=10, choices=ProductType.choices)
     active = models.BooleanField(default=True)
-    capacity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(Decimal('0'))])
+    capacity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(Decimal('0.01'))])
     low_stock_threshold = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(Decimal('0'))])
+    legacy_invalid_capacity = models.BooleanField(default=False, editable=False)
 
     def clean(self):
         super().clean()
         capacity = Decimal(str(self.capacity)) if self.capacity is not None else None
         threshold = Decimal(str(self.low_stock_threshold)) if self.low_stock_threshold is not None else None
-        if capacity is not None and capacity < 0:
-            raise ValidationError({'capacity': 'Capacity cannot be negative.'})
-        if threshold is not None and threshold < 0:
-            raise ValidationError({'low_stock_threshold': 'Threshold cannot be negative.'})
+        if capacity is not None and (not capacity.is_finite() or capacity <= 0):
+            raise ValidationError({'capacity': 'Capacity must be finite and greater than zero.'})
+        if threshold is not None and (not threshold.is_finite() or threshold < 0):
+            raise ValidationError({'low_stock_threshold': 'Threshold must be finite and nonnegative.'})
         if capacity is not None and threshold is not None and threshold > capacity:
             raise ValidationError({'low_stock_threshold': 'Threshold cannot exceed capacity.'})
 
     def save(self, *args, **kwargs):
         self.clean()
+        if self.legacy_invalid_capacity:
+            self.legacy_invalid_capacity = False
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = set(kwargs['update_fields']) | {'legacy_invalid_capacity'}
         if self.pk:
             old = type(self).objects.get(pk=self.pk)
             if old.station_id != self.station_id or old.product_type != self.product_type or old.label != self.label:
@@ -127,7 +132,7 @@ class Tank(models.Model):
 
     class Meta:
         ordering = ["label"]
-        constraints = [models.UniqueConstraint(fields=['station', 'identifier'], name='unique_tank_identifier_station'), models.CheckConstraint(condition=(Q(capacity__isnull=True) | Q(capacity__gte=0)) & (Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__gte=0)) & (Q(capacity__isnull=True) | Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__lte=models.F('capacity'))), name='tank_valid_capacity_threshold')]
+        constraints = [models.UniqueConstraint(fields=['station', 'identifier'], name='unique_tank_identifier_station'), models.CheckConstraint(condition=(Q(capacity__isnull=True) | Q(capacity__gte=0)) & (Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__gte=0)) & (Q(capacity__isnull=True) | Q(low_stock_threshold__isnull=True) | Q(low_stock_threshold__lte=models.F('capacity'))), name='tank_valid_capacity_threshold'), models.CheckConstraint(condition=Q(capacity__isnull=True) | Q(capacity__gt=0) | Q(capacity=0, legacy_invalid_capacity=True), name='tank_capacity_positive_or_legacy')]
 
     def __str__(self):
         return f"{self.station.name} - {self.label}"
@@ -451,4 +456,6 @@ class DailyResult(models.Model):
     def __str__(self):
         return f"Result for entry {self.daily_entry_id}"
 
-from .stage_models import TradingDay, StageRevision, StageReading, StageEvidence, StageDelivery, StageMovement, StageFinancialFact, EquipmentSnapshot, HistoricalEquipmentResolution, DraftHandover
+from .stage_models import TradingDay, StageRevision, StageReading, StageEvidence, StageDelivery, StageMovement, StageFinancialFact, EquipmentSnapshot, HistoricalEquipmentResolution, DraftHandover, EvidenceRecovery
+
+from .physical_models import PhysicalCalculation, TankCapacityAttestation, TankThresholdAttestation

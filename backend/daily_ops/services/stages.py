@@ -58,6 +58,8 @@ def invalidate_after_revision(revision):
     reason = f'Invalidated by {revision.stage} revision {revision.pk} for {day}; recalculation is not yet available.'
     DailyEntry.objects.filter(station=revision.day.station, status='submitted', entry_date__gte=day, calculation_status='available').update(calculation_status='unavailable', calculation_reason=reason)
     if revision.stage == 'operational':
+        from .physical import invalidate
+        invalidate(revision.day.station, day, reason)
         StageRevision.objects.filter(day__station=revision.day.station, day__trading_date__gt=day, stage='operational', status='submitted').update(calculation_status='unavailable', calculation_reason=reason)
 
 
@@ -67,4 +69,6 @@ def capture_equipment_snapshot(station, actor, day):
     return EquipmentSnapshot.objects.create(
         station=station, effective_from=day, recorded_by=actor,
         nozzle_ids=list(Nozzle.objects.filter(pump__station=station, pump__active=True, active=True).order_by('id').values_list('id', flat=True)),
-        tank_ids=list(Tank.objects.filter(station=station, active=True).order_by('id').values_list('id', flat=True)))
+        tank_ids=list(Tank.objects.filter(station=station, active=True).order_by('id').values_list('id', flat=True)),
+        tank_capacities={str(t.id): str(t.capacity) if t.capacity is not None else None for t in Tank.objects.filter(station=station, active=True)},
+        tank_thresholds={str(t.id): str(t.low_stock_threshold) if t.low_stock_threshold is not None else None for t in Tank.objects.filter(station=station, active=True)})

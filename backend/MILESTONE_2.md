@@ -71,3 +71,28 @@ PostgreSQL-specific test skipped). Django system checks and migration
 consistency checks passed. Fresh and representative legacy migration tests,
 including preservation and review flags across migrations 0027–0029, ran in
 disposable test databases. SQLite does not establish PostgreSQL lock guarantees.
+
+## Evidence replay and recovery integrity
+
+An idempotent draft upload replay now verifies that stored bytes exist and match
+the immutable SHA-256 before returning success. Missing copies and hash conflicts
+return 409; storage service errors return 503. The same verification covers
+reading, delivery and financial evidence, downloads, initial uploads and all
+attached evidence during submission. Missing or corrupt copies may be restored
+without changing existing objects. Owners can recover submitted or draft evidence;
+current draft owners can recover their drafts. Recovery requires the original
+matching bytes, writes a distinct storage object, verifies it before success,
+and records an append-only actor/time/action event without changing submitted
+records or the original evidence identity, path, hash and associations. Evidence
+with recovery history cannot be deleted from drafts because its audit history
+must remain intact. `EvidenceRecoveryTests` covers missing files, matching and
+mismatched bytes, corruption, storage failures, repeated retries, permissions,
+cross-station access and submitted immutability. `EvidenceRecoveryMigrationTests`
+verifies the additive 0035 migration preserves submitted evidence and facts.
+Storage/database crash atomicity and production storage guarantees remain in
+Milestone 8; unreferenced objects may require reconciliation.
+
+Evidence remediation verification: 191 tests ran (190 passed and one
+PostgreSQL-specific test skipped). The fresh test database and representative
+0034–0035 evidence-preservation migration passed; Django system checks,
+migration consistency and tracked/untracked diff checks passed.

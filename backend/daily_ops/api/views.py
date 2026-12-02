@@ -163,7 +163,7 @@ class StationProductSettingsView(APIView):
             with transaction.atomic():
                 from ..models import Station, ProductPrice
                 Station.objects.select_for_update().get(pk=request.user.station_id)
-                protect_results(request.user.station, serializer.validated_data['effective_from'])
+                protect_results(request.user.station, serializer.validated_data['effective_from'], include_physical=False)
                 instance = serializer.save(station=request.user.station)
                 for kind, amount in [('selling', instance.selling_price), ('landing', instance.landing_cost)]:
                     ProductPrice.objects.create(station=instance.station, product_type=instance.product_type, kind=kind, amount=amount, effective_from=instance.effective_from, created_by=request.user)

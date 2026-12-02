@@ -236,7 +236,8 @@ calendar date. Submissions after that instant are accepted and returned as late.
   official facts and revision history. Use `financial` for the other stage.
   `GET /api/stage-evidence/5/` streams authorized evidence as an attachment.
   `DELETE /api/stage-evidence/5/` explicitly removes evidence only from a
-  draft owned by the requester; submitted evidence cannot be deleted.
+  draft owned by the requester; submitted evidence and evidence with recovery
+  history cannot be deleted.
   Cross-station access returns 404.
 
 Readings expose `opening`, `opening_source` (previous stage reading ID),
@@ -312,3 +313,149 @@ verified and stages that predate an explicit legacy link are exposed as
 remain retrievable in history and included as unavailable in report completeness,
 but cannot supply official readings. The owner attests the historical equipment
 and a manager creates a correction referencing that revision and a reason.
+
+## Milestone 3: physical reconciliation and inventory
+
+These session-authenticated routes are scoped to the caller's assigned station;
+assigned managers and owners may read results and calculate one trading day.
+No calculation request changes submitted facts. Existing financial reports
+still identify stage financial calculations as unavailable until Milestone 4.
+
+* `POST /api/trading-days/YYYY-MM-DD/physical/` calculates the latest reviewed,
+  official operational submission. An identical retry returns 200 and the same
+  result; a new calculation returns 201. No reviewed submission returns 400.
+  Computation is separate from fact submission and runs under the station lock.
+* `GET /api/trading-days/YYYY-MM-DD/physical/` returns the current result, or
+  `{trading_date, status: "unavailable", totals_complete: false, reason}`.
+  `?history=true` returns all calculation revisions including invalidated ones.
+  Each result includes `id`, `revision`, actor/time, current/invalidation
+  metadata, equipment snapshot or resolution, `status`, `totals_complete`,
+  `reasons`, `station_totals`, and `nozzles`, `pumps`, `tank_groups`, `products`
+  and individual `deliveries`. Volumes/rates are decimal strings, unavailable
+  values are null. Product and station shortage/excess totals are separate.
+  Nozzle entries name their source reading, opening provenance and mapping;
+  tank groups name their reading, pump, delivery and movement IDs and the
+  effective settings ID. The original submission API exposes evidence.
+  `observed_calibration_rate` is `(chargeable pump / sales-related tank) - 1`;
+  a zero denominator yields null and `percentage_reason`. Tolerances are
+  inclusive, rates are fractions, and decimal results are not rounded before
+  serialization. `status: incomplete` means some component cannot be safely
+  calculated; consumers must not present null aggregate values as zero.
+* `GET /api/station/inventory/` gives tank closing stock, its stage or legacy
+  reading source, Lagos trading date, age and freshness, capacity, utilisation,
+  threshold and indicators. `physical_result` supplies the matching current
+  calculated tank breakdown if available. Product and station stock totals
+  are provided only when all included active tanks have readings on the same
+  date; otherwise `totals_complete` is false and totals are null.
+
+Corrections invalidate current results on that date and later dates atomically;
+old records remain accessible in history. Recalculation is explicit and a
+historically invalidated opening remains unavailable pending a corrected
+submission or the later downstream dependency engine. This contract requires
+frontend adaptation; no frontend files are changed here.
+
+Inventory includes `movement_totals_complete` separately from stock
+`totals_complete`; opening stock, actual delivered, stock depletion and
+non-sales consumption totals are null unless every included tank has an
+available physical result on the common date. Capacity and threshold totals
+are null if any applicable tank lacks that configuration.
+
+### Physical audit remediation: delivery dates and historical capacity
+
+A delivery's actual `delivery_date` must match the operational trading date for
+its received quantity to enter that day's physical calculation. A stage may be
+submitted late; its submission timestamp does not change the delivery date.
+Dates that differ are retained with their evidence and individually expose
+`attribution_valid: false` and an actionable reason. The affected tank's
+`delivered`, `tank_movement` and sales inputs are null; the separate
+`known_delivered_subtotal` includes only date-matched deliveries and is not a
+complete total. Use the existing reasoned operational correction workflow to
+correct the recorded fact: the original revision and evidence remain in history,
+and the correction invalidates affected physical calculations.
+
+Equipment snapshots created after this change record the configured tank
+capacities effective on their snapshot date. Old snapshots are not backfilled
+from current equipment values. Unknown historical capacity makes affected
+physical calculations incomplete. A missing, null, malformed, zero, negative or non-finite snapshot capacity is
+unavailable and requires an owner attestation before affected derived results
+can be calculated.
+The tank group includes `capacity`, `capacity_known`, `capacity_snapshot`,
+`capacity_attestation`, `opening_capacity_exceeded` and
+`closing_capacity_exceeded`. Excess opening or closing stock makes sales inputs
+unavailable while preserving readings and independently valid pump facts.
+
+`GET /api/station/equipment/tanks/{id}/capacity-attestations/` returns the
+station-scoped history. An owner can `POST` an exact-date historical attestation,
+for example `{"trading_date":"2026-02-01","capacity":"2000.00","reason":"Verified original tank records"}`.
+For a correction include `expected_revision` equal to the latest attestation ID
+for that tank and date. The owner, reason, timestamp and superseded revision are
+recorded; stale requests are rejected. The attestation affects only the named
+date and transactionally invalidates saved physical results from that date
+onwards. Managers can read but cannot create attestations.
+
+Inventory tank entries include `movement_totals_complete` and
+`movement_incomplete_reasons`; product and station movement totals are null
+when the underlying physical result is incomplete. Independently known closing
+stock and the physical component remain visible. `historical_capacity` and
+`historical_capacity_known` describe the capacity applicable to the reading;
+the existing `capacity` and utilisation describe current equipment configuration.
+
+### Cumulative audit safeguards
+
+Tank capacity must be a strictly positive finite decimal; zero is valid for
+fuel readings and thresholds, but not capacity. Existing zero-capacity records
+are preserved and marked as legacy invalid; capacity attestation history exposes
+`legacy_invalid_capacity` for those records. They cannot supply calculations,
+and inventory reports `current_capacity_invalid` with unavailable capacity
+and utilisation. Correcting a tank's capacity clears its legacy marker.
+
+Equipment snapshots capture the configured low-stock threshold for their
+effective date. The physical tank group exposes `low_stock_threshold`,
+`threshold_snapshot`, `threshold_attestation`, `low_stock`, and
+`low_stock_assessment_reason`. Missing or invalid historical threshold produces
+null low-stock assessment without blocking otherwise valid physical results.
+Inventory's `low_stock_threshold` and `low_stock` use the reading's dated
+threshold; `current_low_stock_threshold` separately shows current equipment
+configuration. Missing historical thresholds are never inferred from today's
+settings.
+
+`GET /api/station/equipment/tanks/{id}/threshold-attestations/` lists dated
+station-scoped history. Owners can POST
+`{"trading_date":"2026-02-01","threshold":"500.00","reason":"Verified original records"}`.
+A same-date correction requires `expected_revision` of the latest attestation.
+The actor, reason, timestamp and superseded revision are retained; stale writes
+are rejected. The exact-day attestation invalidates affected current physical
+results transactionally; original submissions and results remain accessible.
+
+For Django administration, non-superuser staff with model permissions can only
+view their own station's registered operational records and users; related
+filters and mutation actions are disabled. Group administration and station or
+user mutations are restricted to superusers, who retain platform-level access.
+Operational configuration remains read-only in admin and uses the audited APIs.
+
+### Evidence integrity and recovery
+
+An upload replay succeeds only when an accessible stored copy matches the
+original SHA-256 and the key, actor, target and supplied bytes match. The same
+integrity check applies to reading, delivery and financial evidence, authorised
+downloads and all attached evidence during submission. Initial writes are also
+verified before success. Missing evidence
+returns HTTP 409; a stored or supplied hash mismatch returns 409 and is never
+overwritten. Storage service failures return HTTP 503 and should be retried.
+
+`POST /api/stage-evidence/{id}/recover/` accepts multipart `image` containing
+the original bytes. A station owner can recover draft or submitted evidence;
+the current draft owner can recover their own draft evidence. Other users and
+cross-station requests receive 404. If all stored copies are missing or corrupt, a verified
+matching copy is written to a new storage path and checked again before success.
+The original evidence record, path, hash, associations and submission are not
+changed. Recovery returns `{id, recovered: true, audit_id}`; a matching retry
+when a verified copy already exists returns `recovered: false` and records the
+verification. `GET /api/stage-evidence/{id}/recover/` lists station-scoped audit
+events with actor, time and action. A missing or corrupt recovered copy can be recovered
+again; existing audit history is retained.
+
+Recovery uses a distinct path to avoid overwriting existing evidence. Storage
+and database commits are not atomic: ordinary audit-write failures clean up the
+new copy, but a crash or storage failure can leave an unreferenced object for
+later storage reconciliation. Existing corrupted objects are not replaced.

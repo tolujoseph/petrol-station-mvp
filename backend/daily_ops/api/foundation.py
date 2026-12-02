@@ -24,13 +24,15 @@ def station_for(user, write=False):
     return user.station
 
 
-def protect_results(station, day):
+def protect_results(station, day, include_physical=True):
     # Conservative until dependencies and recalculation are implemented.
     from ..models import StageRevision
     legacy_affected = DailyEntry.objects.filter(station=station, status=DailyEntry.Status.SUBMITTED,
                                                 entry_date__gte=day, result__isnull=False).exists()
     stages_affected = StageRevision.objects.filter(day__station=station, day__trading_date__gte=day, status='submitted', calculation_status='available').exists()
-    if legacy_affected or stages_affected:
+    from ..models import PhysicalCalculation
+    physical_affected = include_physical and PhysicalCalculation.objects.filter(station=station, trading_date__gte=day, current=True, status='available').exists()
+    if legacy_affected or stages_affected or physical_affected:
         raise ValidationError({'effective_from': 'Existing submitted results or stages may be affected; historical recalculation is not available.'})
 
 
@@ -240,6 +242,8 @@ class OpeningView(APIView):
             obj = VerifiedOpening(**data, verified_by=request.user)
             check_model(obj)
             obj.save()
+            from ..services.physical import invalidate
+            invalidate(station, data['trading_date'], f'Invalidated by verified opening {obj.pk}.')
             # Preserve previously submitted readings and flag any inherited
             # openings that may now require historical review.
             from ..models import StageRevision
@@ -302,7 +306,7 @@ class VersionedSettingsView(APIView):
                 previous = ProductPrice.objects.filter(station=station, product_type=data['product_type'], kind=data['kind'], effective_from=data['effective_from'], is_current=True).first()
                 if previous and previous.amount == data['amount']:
                     return Response(self.serializer_class(previous).data, status=200)
-            protect_results(station, data['effective_from'])
+            protect_results(station, data['effective_from'], include_physical=self.model is ProductReconciliationSettings)
             if self.model is ProductPrice:
                 if previous:
                     if expected_revision != previous.id:
@@ -316,6 +320,9 @@ class VersionedSettingsView(APIView):
             check_model(obj)
             try:
                 obj.save()
+                if self.model is ProductReconciliationSettings:
+                    from ..services.physical import invalidate
+                    invalidate(station, data['effective_from'], f'Invalidated by reconciliation settings {obj.pk}.')
             except IntegrityError:
                 raise ValidationError({'effective_from': 'A configuration already exists for this date.'})
         return Response(self.serializer_class(obj).data, status=201)

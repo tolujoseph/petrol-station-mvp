@@ -1,5 +1,6 @@
 from django.contrib import admin
-from django.contrib.auth.admin import UserAdmin
+from django.contrib.auth.admin import UserAdmin, GroupAdmin
+from django.contrib.auth.models import Group
 
 from .models import (
     DailyEntry,
@@ -30,6 +31,8 @@ class ConfigurationReadOnlyAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
+        if request.user.is_superuser:
+            return qs
         if not request.user.station_id:
             return qs.none()
         field = {'Nozzle': 'pump__station', 'PumpTankMapping': 'pump__station', 'VerifiedOpening': None,
@@ -42,13 +45,88 @@ class ConfigurationReadOnlyAdmin(admin.ModelAdmin):
         return qs.filter(**{field: request.user.station})
 
 
+    def get_actions(self, request):
+        return super().get_actions(request) if request.user.is_superuser else {}
+
+    def get_list_filter(self, request):
+        # Related-field list filters otherwise reveal all stations or equipment.
+        return super().get_list_filter(request) if request.user.is_superuser else ()
+
+    def has_view_permission(self, request, obj=None):
+        if not super().has_view_permission(request, obj):
+            return False
+        return obj is None or self.get_queryset(request).filter(pk=obj.pk).exists()
+
+
+class PlatformOnlyGroupAdmin(GroupAdmin):
+    def has_module_permission(self, request):
+        return request.user.is_superuser
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+
+admin.site.unregister(Group)
+admin.site.register(Group, PlatformOnlyGroupAdmin)
+
+
 @admin.register(Station)
 class StationAdmin(admin.ModelAdmin):
     list_display = ("name", "location", "created_at")
 
+    def get_actions(self, request):
+        return super().get_actions(request) if request.user.is_superuser else {}
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        return qs if request.user.is_superuser else qs.filter(pk=request.user.station_id)
+
+    def has_view_permission(self, request, obj=None):
+        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or obj.pk == request.user.station_id)
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
 
 @admin.register(User)
 class CustomUserAdmin(UserAdmin):
+    def get_actions(self, request):
+        return super().get_actions(request) if request.user.is_superuser else {}
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        return qs if request.user.is_superuser else qs.filter(station_id=request.user.station_id) if request.user.station_id else qs.none()
+
+    def has_view_permission(self, request, obj=None):
+        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or (request.user.station_id is not None and obj.station_id == request.user.station_id))
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def get_list_filter(self, request):
+        return super().get_list_filter(request) if request.user.is_superuser else ()
+
     fieldsets = UserAdmin.fieldsets + (
         (
             "Daily Ops",
