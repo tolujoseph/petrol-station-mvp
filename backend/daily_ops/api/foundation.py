@@ -306,7 +306,10 @@ class VersionedSettingsView(APIView):
                 previous = ProductPrice.objects.filter(station=station, product_type=data['product_type'], kind=data['kind'], effective_from=data['effective_from'], is_current=True).first()
                 if previous and previous.amount == data['amount']:
                     return Response(self.serializer_class(previous).data, status=200)
-            protect_results(station, data['effective_from'], include_physical=self.model is ProductReconciliationSettings)
+            legacy_price_correction = (self.model is ProductPrice and request.user.role == User.Role.OWNER
+                                       and bool(data.get('reason', '').strip()))
+            if not legacy_price_correction:
+                protect_results(station, data['effective_from'], include_physical=self.model is ProductReconciliationSettings)
             if self.model is ProductPrice:
                 if previous:
                     if expected_revision != previous.id:
@@ -320,6 +323,11 @@ class VersionedSettingsView(APIView):
             check_model(obj)
             try:
                 obj.save()
+                from ..services.financial import invalidate as invalidate_financial
+                invalidate_financial(station, data['effective_from'], f'Invalidated by configuration {obj.pk}.')
+                if legacy_price_correction:
+                    DailyEntry.objects.filter(station=station, status='submitted', entry_date__gte=data['effective_from'], calculation_status='available').update(
+                        calculation_status='unavailable', calculation_reason=f'Invalidated by price revision {obj.pk}.')
                 if self.model is ProductReconciliationSettings:
                     from ..services.physical import invalidate
                     invalidate(station, data['effective_from'], f'Invalidated by reconciliation settings {obj.pk}.')

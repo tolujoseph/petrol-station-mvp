@@ -459,3 +459,162 @@ Recovery uses a distinct path to avoid overwriting existing evidence. Storage
 and database commits are not atomic: ordinary audit-write failures clean up the
 new copy, but a crash or storage failure can leave an unreferenced object for
 later storage reconciliation. Existing corrupted objects are not replaced.
+
+### Milestone 4 financial reconciliation
+
+`GET /api/trading-days/{date}/financial-reconciliation/` returns the current
+snapshot or unavailable; `?history=true` returns retained versions. `POST` by a
+station owner or manager calculates or idempotently returns the current result.
+It consumes the official stages and current physical calculation, recording their
+IDs, product settings and independent selling/landing price provenance. Partial
+metrics and explicit reasons identify unavailable dependencies. Discrepancy signs
+are positive for shortage. Product net profit is before unallocated shared
+expenses; station net includes shared expenses once. Other classifications are
+unresolved and block a complete net result. Cash-paid expenses alone reduce
+expected remaining cash and expected deposit; deposit verification is deferred.
+
+Owners create financial fields with `POST /api/station/financial-fields/`
+(`name`, `classification`, optional `active`). Create an audited version with
+`POST /api/station/financial-fields/{key}/`, providing `expected_revision` and
+`reason`; setting `active` false hides a field, true restores it. `GET` lists
+current versions; `?history=true` or the key endpoint exposes history. Financial
+facts can supply an active `field_version` ID; the server fixes its classification
+and retains the version reference. Managers cannot configure fields. Existing
+classification-based facts continue to work.
+
+#### Financial coverage and classification safeguards
+
+Financial responses include `coverage` and `known_product_subtotals`. Station
+physical-dependent totals are null when dated equipment coverage or physical
+reconciliation is incomplete, even when a product subtotal is known. The
+station exposes expected and pump net discrepancies, separate shortage and
+excess totals, and per-method anomaly indicators. An anomaly is true if any
+product breaches tolerance; null means the assessment is incomplete and no
+known breach establishes an anomaly. Product results remain independently
+available where their inputs are valid.
+
+Standard classifications remain available without a configured field, including
+when only some fields are configured. A fact using `field_version` must select a
+current active station field; its classification is set by that version.
+Existing unconfigured facts remain readable and editable without changing their
+classification. Configured facts retain their version and classification during
+edits; they cannot be removed from a draft. Financial correction drafts copy all
+facts from the previous submission with a `source_fact_id`; inherited evidence
+IDs refer to the original, retained attachments. Copied facts cannot be silently
+removed; explicit amount amendments are captured in the reasoned revision. An owner
+may explicitly select the current active version of the same field in a
+reasoned correction, including a corrected classification. Hidden or historical
+versions cannot be used for new facts. Facts tied to a historical version remain
+editable with that original identity and remain auditable after submission.
+
+Older unfinished correction drafts restore each missing historical fact as a
+separate record via
+`POST /api/stage-revisions/{id}/restore-financial-lineage/` with
+`expected_version` and the previous revision's `source_fact`. A shared
+classification, amount or field version does not establish identity; existing
+draft facts cannot be linked or reassigned to a historical source. The
+restoration never moves evidence from another draft fact; inherited evidence
+continues to point to its original source. Each restoration records the actor,
+time, source, resulting fact and correction reason in
+`financial_lineage_recoveries`. An identical restoration retry returns the same
+recovery ID with `replayed: true`, including after submission. Only the current
+draft owner can recover or replay it; stale owners and other stations are denied.
+Submission checks all source links, configured classifications and inherited
+evidence. No historical field versions or source links are invented by migration.
+
+Migration 0041 marks pre-existing unlinked correction-draft facts as
+`lineage_ambiguous`, because they may be either new transactions or historical
+copies. Earlier manually linked facts are also marked ambiguous, and those links
+are flagged `source_link_untrusted`; unsubmitted links are detached while their
+audit records are retained. Untrusted links do not inherit evidence. A correction
+can be submitted, but financial totals that could double-count ambiguous facts
+remain partial and its revenue review has unknown impact. Earlier affected
+current calculations are invalidated, with historical payloads retained. Review
+responses retain previously recorded impact separately while showing the current
+impact as unknown. Pending lists also show unresolved lineage even if an earlier
+review was acknowledged. Acknowledgement alone does not resolve uncertainty.
+
+Owners inspect the current submission, evidence references and resolution
+history with `GET /api/trading-days/{date}/financial-ambiguity-resolutions/`.
+The normal stage history and evidence endpoints retain access to prior revisions
+and attachments. To resolve one or more ambiguous facts, owners POST to the same
+endpoint with `expected_revision`, a UUID `idempotency_key`, a correction `reason`,
+and `decisions`, each containing `fact_id`, `decision` (`independent`, `duplicate`,
+or `superseded`) and a nonblank `reason`. Independent facts are counted; duplicate
+and superseded facts are excluded from calculations without deletion or evidence
+reassignment. The owner decision creates a new official correction and records
+actor, time, original state, decisions and change from recorded inclusion.
+The true pre-resolution impact can remain unknown. A repeated identical request
+returns the same audit record; changed payloads or actors cannot reuse the key.
+An unfinished financial draft must be completed before resolution. Recalculation
+runs after the correction commits; if it fails, retry this request or the normal
+financial calculation endpoint. A successful normal calculation attaches its
+result to the matching resolution audit only when the frozen payload and source
+references also match, in addition to the station and financial revision;
+later calculations cannot replace that recorded impact. Later correction drafts
+inherit the decision.
+
+Each new resolution freezes its original financial impact and exact operational
+and physical result references at submission. If its normal calculation fails
+and a later correction becomes official, an owner can POST
+`/api/station/financial-ambiguity-resolutions/{id}/recover-impact/`. Recovery
+records the frozen impact as a historical, non-current calculation; it never
+replaces the latest official result. Repeated requests return the same record.
+The resolution's `impact_recovery` reports `complete`, `partial`, `pending` or
+`unavailable`, with a reason when dependencies are incomplete or unavailable.
+Older resolutions without retained inputs, or captures that failed, cannot be
+safely reconstructed from mutable current settings; their impact remains
+explicitly unavailable. Migration 0044 also marks previously attached results
+without matching frozen provenance unavailable; it preserves their associations
+and payloads but does not expose them as verified impacts. Migration 0045 also
+checks the validity of matching source references and frozen facts. A missing
+physical dependency can support a partial impact only when the snapshot records
+the missing dependency; it cannot support a complete impact. This endpoint does not provide general historical
+recalculation, which remains Milestone 6 work.
+
+Normal financial submissions and owner-resolution corrections both validate
+source lineage, configured classifications and the integrity of inherited and
+direct evidence before becoming official. Missing or corrupt evidence prevents
+submission. Ordinary submissions require effective gross-cash and actual-cash
+facts; duplicate and superseded facts do not satisfy these requirements. An owner
+resolution may expose missing historical actual cash: the result remains partial,
+while independently known sales, expenses, profit and expected deposit remain
+available. Actual cash and its discrepancy stay null until recorded; a recorded
+zero remains zero.
+
+Ambiguity affects dependent metrics only: for example, uncertain expenses leave
+known sales and gross profit available, while cash-paid expense uncertainty
+affects expected cash and deposit. `known_financial_subtotals` exclude uncertain
+facts and are labelled as subtotals. Migration 0042 marks potentially ambiguous
+unlinked submitted corrections created before the 0041 workflow, including
+legacy replacements, propagates uncertainty to descendants and invalidates
+affected current calculations. New unlinked facts created under the later
+explicit-copy workflow are not inferred to be duplicates.
+
+Direct classification changes require a reasoned owner correction. A submitted
+financial correction that changes accounted sales, including product attribution,
+creates an owner-review flag without blocking the submission. The flag captures
+the prior and corrected facts and sales, product impacts, submitting actor, time
+and correction reason. When an unresolved classification or incomplete source
+prevents an impact calculation, the flag reports an unknown impact. `revenue_review`
+on the submitted revision and financial result exposes the correction's flag;
+`pending_revenue_reviews` on results and the trading-day count keep earlier
+unreviewed flags visible after later corrections. Results remain official without
+approval.
+
+Owners can list `GET /api/station/financial-correction-reviews/` (optionally
+`?pending=true`) and acknowledge a flag with `POST
+/api/station/financial-correction-reviews/{id}/review/` and a nonblank `note`.
+The acknowledgement records owner and time; an identical retry is idempotent.
+Historical flags are retained. Migration 0039 backfills identifiable prior
+corrections from their recorded facts without inventing attribution or review.
+First replacements of legacy financial entries are also flagged with unknown
+historical impact because legacy cash-banked facts do not establish gross cash
+sales. The original legacy transaction values remain visible in the flag.
+Notifications are deferred to Milestone 6. The flag signals a revenue change,
+not proof of misconduct: the system does not infer intent from transaction amounts.
+
+Price provenance includes the selected legacy row, original value and rejection
+reason for invalid negative legacy values; such values never enter calculations.
+Migration 0037 invalidates older current financial snapshots while preserving
+their payloads and all input records. Recalculate to apply these safeguards.

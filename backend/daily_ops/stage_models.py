@@ -116,7 +116,12 @@ class StageMovement(models.Model):
 
 class StageFinancialFact(models.Model):
     revision = models.ForeignKey(StageRevision, on_delete=models.PROTECT, related_name='financial_facts')
+    source_fact = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='correction_facts')
+    lineage_ambiguous = models.BooleanField(default=False, editable=False)
+    source_link_untrusted = models.BooleanField(default=False, editable=False)
+    financial_effect = models.CharField(max_length=16, choices=[('included', 'Included'), ('excluded', 'Excluded')], default='included', editable=False)
     classification = models.CharField(max_length=40)
+    field_version = models.ForeignKey('daily_ops.FinancialFieldVersion', null=True, blank=True, on_delete=models.PROTECT)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
     product_type = models.CharField(max_length=10, blank=True)
     fact_date = models.DateField(null=True)
@@ -126,7 +131,8 @@ class StageFinancialFact(models.Model):
     payment_method = models.CharField(max_length=40, blank=True)
 
     class Meta:
-        constraints = [models.CheckConstraint(condition=Q(amount__gte=0), name='stage_financial_nonnegative')]
+        constraints = [models.CheckConstraint(condition=Q(amount__gte=0), name='stage_financial_nonnegative'),
+                       models.UniqueConstraint(fields=['revision', 'source_fact'], condition=Q(source_fact__isnull=False), name='unique_financial_source_per_revision')]
 
 
 class EquipmentSnapshot(models.Model):
@@ -171,3 +177,17 @@ class EvidenceRecovery(models.Model):
     recorded_at = models.DateTimeField(auto_now_add=True)
     action = models.CharField(max_length=24, choices=[('restored', 'Restored'), ('verified_existing', 'Verified existing')])
     storage_name = models.CharField(max_length=500, blank=True)
+
+
+class FinancialLineageRecovery(models.Model):
+    """Audit an explicitly chosen prior fact, without inferring its identity."""
+    revision = models.ForeignKey(StageRevision, on_delete=models.PROTECT, related_name='financial_lineage_recoveries')
+    source_fact = models.ForeignKey(StageFinancialFact, on_delete=models.PROTECT, related_name='lineage_recovery_sources')
+    fact = models.OneToOneField(StageFinancialFact, on_delete=models.PROTECT, related_name='lineage_recovery')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    action = models.CharField(max_length=16, choices=[('restored', 'Restored'), ('linked', 'Linked')])
+    reason = models.TextField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['revision', 'source_fact', 'action'], name='unique_financial_lineage_action')]

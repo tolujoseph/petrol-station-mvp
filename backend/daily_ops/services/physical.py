@@ -26,6 +26,8 @@ def serial(value):
 
 
 def invalidate(station, day, reason):
+    from .financial import invalidate as invalidate_financial
+    invalidate_financial(station, day, reason)
     PhysicalCalculation.objects.filter(station=station, trading_date__gte=day, current=True).update(
         current=False, invalidated_at=timezone.now(), invalidation_reason=reason)
 
@@ -219,6 +221,8 @@ def calculate_day(station, day, actor):
     payload = calculate(revision)
     if previous:
         invalidate(station, day, 'Replaced by a new physical calculation.')
+    from .financial import invalidate as invalidate_financial
+    invalidate_financial(station, day, 'Physical calculation changed.')
     result = PhysicalCalculation.objects.create(station=station, revision=revision, trading_date=day,
         calculated_by=actor, status=payload['status'], payload=payload)
     return result, True

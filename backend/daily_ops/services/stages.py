@@ -57,6 +57,8 @@ def invalidate_after_revision(revision):
     day = revision.day.trading_date
     reason = f'Invalidated by {revision.stage} revision {revision.pk} for {day}; recalculation is not yet available.'
     DailyEntry.objects.filter(station=revision.day.station, status='submitted', entry_date__gte=day, calculation_status='available').update(calculation_status='unavailable', calculation_reason=reason)
+    from .financial import invalidate as invalidate_financial
+    invalidate_financial(revision.day.station, day, reason)
     if revision.stage == 'operational':
         from .physical import invalidate
         invalidate(revision.day.station, day, reason)

@@ -1,0 +1,195 @@
+"""Versioned financial reconciliation; input facts are never changed here."""
+from collections import defaultdict
+from decimal import Decimal
+from django.db import transaction
+from django.utils import timezone
+from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductSettings, ProductReconciliationSettings, Station, Tank, Nozzle
+from .calculations import resolve_price
+from .physical import serial
+from .stages import official_revisions
+from .financial_facts import effective_facts
+
+ZERO = Decimal('0')
+SALES = {'gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales'}
+
+
+def invalidate(station, day, reason):
+    FinancialCalculation.objects.filter(station=station, trading_date__gte=day, current=True).update(current=False, invalidated_at=timezone.now(), invalidation_reason=reason)
+
+
+def price(station, product, kind, day):
+    result = resolve_price(station, product, kind, day)
+    legacy = None
+    if result['price_id'] is None:
+        legacy = ProductSettings.objects.filter(station=station, product_type=product, effective_from__lte=day).order_by('-effective_from', '-id').first()
+    original = (legacy.selling_price if kind == 'selling' else legacy.landing_cost) if legacy else result['amount']
+    return result['amount'], {'price_id': result['price_id'], 'legacy_settings_id': legacy.id if legacy else None, 'amount': result['amount'], 'original_value': original, 'invalid_legacy': result['invalid_legacy'], 'rejection_reason': 'Negative legacy price cannot be used.' if result['invalid_legacy'] else None}
+
+
+def calculate(station, day, op, fin, physical):
+    facts = list(fin.financial_facts.select_related('field_version').order_by('id')) if fin else []
+    included = effective_facts(facts)
+    ambiguous_facts = [f for f in included if f.lineage_ambiguous]
+    amounts = defaultdict(lambda: defaultdict(lambda: ZERO))
+    cash_expense = ZERO
+    unknown_expense_methods = []
+    unresolved = []
+    invalid_facts = []
+    fact_types = set()
+    noncash_methods = {'pos', 'bank', 'bank_transfer', 'transfer', 'card', 'credit'}
+    for f in included:
+        if f.field_version_id and (f.field_version.station_id != station.id or f.classification != f.field_version.classification):
+            unresolved.append(f.id); invalid_facts.append(f); continue
+        fact_types.add(f.classification)
+        if f.classification == 'other':
+            unresolved.append(f.id)
+        if f.classification == 'expense' and f.payment_method.strip().lower() not in noncash_methods | {'cash'}:
+            unknown_expense_methods.append(f.id)
+        if f.lineage_ambiguous:
+            continue
+        amounts[f.product_type or ''][f.classification] += f.amount
+        if f.classification == 'expense' and f.payment_method.strip().lower() == 'cash':
+            cash_expense += f.amount
+    gross_present = bool(fin and 'gross_cash_sales' in fact_types)
+    actual_present = bool(fin and 'actual_remaining_cash' in fact_types)
+    unknown_all = bool(unresolved)
+    uncertain = ambiguous_facts + invalid_facts
+    ambiguous_sales = [f for f in uncertain if f.classification in SALES]
+    ambiguous_expenses = [f for f in uncertain if f.classification == 'expense']
+    ambiguous_cash_expenses = [f for f in uncertain if f.classification == 'expense' and f.payment_method.strip().lower() not in noncash_methods]
+    sales_complete = gross_present and not unknown_all and not ambiguous_sales
+    expense_complete = bool(fin) and not unknown_all and not ambiguous_expenses
+    cash_expenses_known = bool(fin) and not unknown_all and not ambiguous_cash_expenses and not unknown_expense_methods
+    financial_complete = gross_present and actual_present and not ambiguous_facts and not invalid_facts
+    shared = amounts['']
+    unallocated_sales = sum((shared[k] for k in SALES), ZERO)
+    physical_products = {p['product']: p for p in physical.payload.get('products', [])} if physical else {}
+    config = (op.equipment_resolution or op.equipment_snapshot) if op else None
+    tank_ids = set(config.tank_ids) if config else set()
+    nozzle_ids = set(config.nozzle_ids) if config else set()
+    tanks = list(Tank.objects.filter(station=station, id__in=tank_ids).values_list('id', 'product_type'))
+    nozzles = list(Nozzle.objects.filter(pump__station=station, id__in=nozzle_ids).values_list('id', 'pump__product_type'))
+    source_products = {product for _, product in tanks + nozzles}
+    if op:
+        source_products.update(op.readings.filter(tank__isnull=False).values_list('tank__product_type', flat=True))
+        source_products.update(op.readings.filter(nozzle__isnull=False).values_list('nozzle__pump__product_type', flat=True))
+    coverage_known = bool(config) and len(tanks) == len(tank_ids) and len(nozzles) == len(nozzle_ids)
+    physical_complete = bool(physical and physical.payload.get('totals_complete') and coverage_known and source_products <= set(physical_products))
+    products = sorted(set(physical_products) | source_products | {f.product_type for f in included if f.product_type})
+    rows = []
+    for product in products:
+        p = physical_products.get(product)
+        valid_physical = bool(p and p['status'] == 'available')
+        selling, selling_source = price(station, product, 'selling', day)
+        landing, landing_source = price(station, product, 'landing', day)
+        settings = ProductReconciliationSettings.objects.filter(station=station, product_type=product, effective_from__lte=day).order_by('-effective_from', '-id').first()
+        reasons = []
+        if not fin: reasons.append('Financial submission is missing.')
+        elif any((f.classification in SALES and (not f.product_type or f.product_type == product)) or
+                 (f.classification == 'expense' and f.product_type == product) or f.classification == 'other'
+                 for f in ambiguous_facts): reasons.append('Product financial facts have unresolved lineage.')
+        elif not gross_present or not actual_present or invalid_facts: reasons.append('Required or valid financial facts are missing.')
+        if not valid_physical: reasons.append('Official physical calculation is missing or incomplete.')
+        if selling is None: reasons.append('Selling price is unavailable.')
+        if landing is None: reasons.append('Landing cost is unavailable.')
+        if not settings: reasons.append('Product financial tolerance is unavailable.')
+        if unallocated_sales: reasons.append('Sales without product attribution cannot be allocated.')
+        if unresolved: reasons.append('Financial facts have unresolved or inconsistent classifications.')
+        vol = lambda k: Decimal(p[k]) if valid_physical and p.get(k) is not None else None
+        expected_vol, pump_vol, sales_vol, consumed = (vol(k) for k in ('expected_sales_volume', 'chargeable_pump_volume', 'sales_related_tank_volume', 'non_sales_consumed'))
+        expected = expected_vol * selling if expected_vol is not None and selling is not None else None
+        pump = pump_vol * selling if pump_vol is not None and selling is not None else None
+        fuel = sales_vol * landing if sales_vol is not None and landing is not None else None
+        non_sales = consumed * landing if consumed is not None and landing is not None else None
+        product_sales_uncertain = any(not f.product_type or f.product_type == product for f in ambiguous_sales)
+        product_expense_uncertain = any(f.product_type == product for f in ambiguous_expenses)
+        accounted = sum((amounts[product][k] for k in SALES), ZERO) if gross_present and not unknown_all and not unallocated_sales and not product_sales_uncertain else None
+        op_exp = amounts[product]['expense'] if fin and not unknown_all and not product_expense_uncertain else None
+        gross_e = expected-fuel if expected is not None and fuel is not None else None
+        gross_p = pump-fuel if pump is not None and fuel is not None else None
+        expenses = op_exp+non_sales if op_exp is not None and non_sales is not None and not unresolved else None
+        diff_e = expected-accounted if expected is not None and accounted is not None else None
+        diff_p = pump-accounted if pump is not None and accounted is not None else None
+        tolerance = settings.financial_tolerance if settings else None
+        rows.append({'product':product, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
+          'selling_price':selling_source, 'landing_cost':landing_source, 'settings_id':settings.id if settings else None, 'financial_tolerance':tolerance,
+          'expected_revenue':expected, 'pump_revenue':pump, 'accounted_revenue':accounted,
+          'expected_shortage':diff_e, 'pump_shortage':diff_p,
+          'expected_within_tolerance':abs(diff_e)<=tolerance if diff_e is not None and tolerance is not None else None,
+          'pump_within_tolerance':abs(diff_p)<=tolerance if diff_p is not None and tolerance is not None else None,
+          'sales_fuel_cost':fuel, 'non_sales_fuel_expense':non_sales, 'operating_expenses':op_exp,
+          'expected_gross_profit':gross_e, 'pump_gross_profit':gross_p,
+          'expected_net_before_shared':gross_e-expenses if gross_e is not None and expenses is not None else None,
+          'pump_net_before_shared':gross_p-expenses if gross_p is not None and expenses is not None else None})
+    gross_cash = sum((a['gross_cash_sales'] for a in amounts.values()), ZERO) if 'gross_cash_sales' in fact_types and not any(f.classification == 'gross_cash_sales' for f in ambiguous_facts) else None
+    actual_cash = sum((a['actual_remaining_cash'] for a in amounts.values()), ZERO) if 'actual_remaining_cash' in fact_types and not any(f.classification == 'actual_remaining_cash' for f in ambiguous_facts) else None
+    expected_cash = gross_cash-cash_expense if cash_expenses_known and gross_cash is not None else None
+    def total(key):
+        return sum((r[key] for r in rows), ZERO) if physical_complete and rows and all(r[key] is not None for r in rows) else None
+    def subtotal(key):
+        values = [r[key] for r in rows if r[key] is not None]
+        return sum(values, ZERO) if values else None
+    station_expected, station_pump = total('expected_revenue'), total('pump_revenue')
+    accounted = sum((sum((a[k] for k in SALES), ZERO) for a in amounts.values()), ZERO) if sales_complete else None
+    expenses = sum((a['expense'] for a in amounts.values()), ZERO) if expense_complete else None
+    non_sales_total = total('non_sales_fuel_expense')
+    total_expenses = expenses+non_sales_total if expenses is not None and non_sales_total is not None and not unresolved else None
+    gross_e, gross_p = total('expected_gross_profit'), total('pump_gross_profit')
+    reasons = []
+    if not op: reasons.append('Operational submission is missing.')
+    if not fin: reasons.append('Financial submission is missing.')
+    elif ambiguous_facts: reasons.append('Migrated draft facts have unresolved lineage; financial totals require review.')
+    elif not financial_complete: reasons.append('Required or valid financial facts are missing.')
+    if not physical: reasons.append('Current physical calculation is missing.')
+    elif not physical_complete: reasons.append('Physical product coverage or station totals are incomplete.')
+    if unresolved: reasons.append('Financial facts have unresolved or inconsistent classifications.')
+    if unknown_expense_methods: reasons.append('Expense payment method is missing or unrecognised; cash reconciliation is unavailable.')
+    complete = bool(rows) and not reasons and all(not r['reasons'] for r in rows)
+    expected_assessments = [r['expected_within_tolerance'] for r in rows]
+    pump_assessments = [r['pump_within_tolerance'] for r in rows]
+    def anomaly(assessments):
+        if any(value is False for value in assessments): return True
+        if not physical_complete or not assessments or any(value is None for value in assessments): return None
+        return False
+    def direction(key, sign):
+        return sum((max(sign * r[key], ZERO) for r in rows), ZERO) if physical_complete and rows and all(r[key] is not None for r in rows) else None
+    return serial({'status':'available' if complete else 'partial', 'reasons':reasons, 'products':rows,
+      'coverage':{'known':coverage_known, 'physical_complete':physical_complete, 'applicable_products':sorted(source_products)},
+      'known_product_subtotals':{key:subtotal(key) for key in ('expected_revenue','pump_revenue','sales_fuel_cost','non_sales_fuel_expense','expected_gross_profit','pump_gross_profit')},
+      'facts':[{'id':f.id,'source_fact':f.source_fact_id,'lineage_ambiguous':f.lineage_ambiguous,'source_link_untrusted':f.source_link_untrusted,'financial_effect':f.financial_effect,'classification':f.classification,'field_version':f.field_version_id,'field_name':f.field_version.name if f.field_version_id else None,'product':f.product_type,'amount':f.amount} for f in facts],
+      'ambiguous_lineage_fact_ids':[f.id for f in ambiguous_facts],
+      'unresolved_fact_ids':unresolved, 'shared_operating_expenses':shared['expense'] if fin and not unknown_all and not any(not f.product_type for f in ambiguous_expenses) else None,
+      'unallocated_sales':unallocated_sales if gross_present and not unknown_all and not any(not f.product_type for f in ambiguous_sales) else None,
+      'known_financial_subtotals':{'accounted_revenue':sum((sum((a[k] for k in SALES), ZERO) for a in amounts.values()), ZERO) if fin else None, 'operating_expenses':sum((a['expense'] for a in amounts.values()), ZERO) if fin else None, 'cash_paid_expenses':cash_expense if fin else None},
+      'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':expected_cash-actual_cash if expected_cash is not None and actual_cash is not None else None,'expected_bank_deposit':expected_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
+      'station':{'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,
+        'expected_shortage':station_expected-accounted if station_expected is not None and accounted is not None else None,
+        'pump_shortage':station_pump-accounted if station_pump is not None and accounted is not None else None,
+        'expected_net_discrepancy':station_expected-accounted if station_expected is not None and accounted is not None else None,
+        'pump_net_discrepancy':station_pump-accounted if station_pump is not None and accounted is not None else None,
+        'expected_shortages':direction('expected_shortage', 1), 'expected_excesses':direction('expected_shortage', -1),
+        'pump_shortages':direction('pump_shortage', 1), 'pump_excesses':direction('pump_shortage', -1),
+        'expected_anomaly':anomaly(expected_assessments), 'pump_anomaly':anomaly(pump_assessments),
+        'sales_fuel_cost':total('sales_fuel_cost'),'non_sales_fuel_expense':non_sales_total,'operating_expenses':expenses,'total_expenses':total_expenses,
+        'expected_gross_profit':gross_e,'pump_gross_profit':gross_p,'expected_net_profit':gross_e-total_expenses if gross_e is not None and total_expenses is not None else None,'pump_net_profit':gross_p-total_expenses if gross_p is not None and total_expenses is not None else None}})
+
+
+@transaction.atomic
+def calculate_day(station, day, actor):
+    Station.objects.select_for_update().get(pk=station.pk)
+    revisions = official_revisions(station).filter(day__trading_date=day)
+    op = revisions.filter(stage='operational').first()
+    fin = revisions.filter(stage='financial').first()
+    if not op and not fin: raise ValueError('No reviewed official submission exists for this date.')
+    physical = PhysicalCalculation.objects.filter(station=station, trading_date=day, revision=op, current=True).first() if op else None
+    previous = FinancialCalculation.objects.filter(station=station, trading_date=day, current=True).first()
+    if previous and previous.operational_revision_id == (op.id if op else None) and previous.financial_revision_id == (fin.id if fin else None) and previous.physical_calculation_id == (physical.id if physical else None):
+        from .financial_impact import attach_matching_impact
+        attach_matching_impact(previous)
+        return previous, False
+    payload = calculate(station, day, op, fin, physical)
+    if previous: invalidate(station, day, 'Superseded by new financial calculation.')
+    result = FinancialCalculation.objects.create(station=station, trading_date=day, operational_revision=op, financial_revision=fin, physical_calculation=physical, calculated_by=actor, status=payload['status'], payload=payload)
+    from .financial_impact import attach_matching_impact
+    attach_matching_impact(result)
+    return result, True

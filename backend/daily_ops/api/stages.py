@@ -14,7 +14,7 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, EvidenceRecovery, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
+from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, EvidenceRecovery, FinancialLineageRecovery, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
                       StageFinancialFact, StageMovement, StageReading, StageRevision, Tank, TradingDay, User)
 from ..services.stage_deadlines import is_late, submission_deadline
 from ..services.stages import official_revisions, opening_for, invalidate_after_revision, capture_equipment_snapshot
@@ -59,7 +59,9 @@ class MovementInput(serializers.Serializer):
 
 class FinancialInput(serializers.Serializer):
     id = serializers.IntegerField(required=False, min_value=1)
-    classification = serializers.ChoiceField(choices=['gross_cash_sales', 'actual_remaining_cash', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'internal_transfer', 'deposit', 'repayment', 'imprest', 'owner_drawing', 'other'])
+    field_version = serializers.IntegerField(required=False, min_value=1)
+    source_fact = serializers.IntegerField(required=False, min_value=1)
+    classification = serializers.ChoiceField(required=False, choices=['gross_cash_sales', 'actual_remaining_cash', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'internal_transfer', 'deposit', 'repayment', 'imprest', 'owner_drawing', 'other'])
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
     product_type = serializers.ChoiceField(choices=['PMS', 'AGO', ''], required=False, allow_blank=True)
     fact_date = serializers.DateField(required=False, allow_null=True)
@@ -67,6 +69,13 @@ class FinancialInput(serializers.Serializer):
     reference = serializers.CharField(required=False, allow_blank=True, max_length=255)
     recipient = serializers.CharField(required=False, allow_blank=True, max_length=255)
     payment_method = serializers.CharField(required=False, allow_blank=True, max_length=40)
+
+    def to_internal_value(self, data):
+        if hasattr(data, 'keys'):
+            unknown = set(data.keys()) - set(self.fields)
+            if unknown:
+                raise serializers.ValidationError({'detail': 'Unexpected fields: ' + ', '.join(sorted(unknown))})
+        return super().to_internal_value(data)
 
 
 class DraftInput(serializers.Serializer):
@@ -76,6 +85,15 @@ class DraftInput(serializers.Serializer):
     deliveries = DeliveryInput(many=True, required=False)
     movements = MovementInput(many=True, required=False)
     financial_facts = FinancialInput(many=True, required=False)
+
+    def validate_financial_facts(self, facts):
+        ids = [row['id'] for row in facts if 'id' in row]
+        sources = [row['source_fact'] for row in facts if 'source_fact' in row]
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError('Duplicate financial fact IDs are not allowed.')
+        if len(sources) != len(set(sources)):
+            raise serializers.ValidationError('A historical source can appear only once.')
+        return facts
 
 
 def current(day, stage):
@@ -90,7 +108,24 @@ def authorized_revision(request, pk):
     return row
 
 
+def inherited_financial_evidence(fact):
+    """Evidence stays on its original immutable fact; follow correction lineage."""
+    ids, seen = [], set()
+    current = fact
+    while current.source_fact_id and not current.source_link_untrusted:
+        source = current.source_fact
+        if source.pk in seen:
+            raise ValidationError({'financial_facts': 'Cyclic fact lineage requires review.'})
+        seen.add(source.pk)
+        ids.extend(source.evidence.values_list('id', flat=True))
+        current = source
+    return list(dict.fromkeys(ids))
+
+
 def detail(rev):
+    from ..models import FinancialCorrectionReview
+    from ..services.financial_review import review_detail
+    revenue_review = FinancialCorrectionReview.objects.filter(revision=rev).select_related('revision__day').first() if rev.stage == 'financial' and rev.status == 'submitted' else None
     readings = []
     for row in rev.readings.all().order_by('id'):
         readings.append({'id': row.id, 'nozzle': row.nozzle_id, 'tank': row.tank_id,
@@ -108,11 +143,16 @@ def detail(rev):
             'previous_revision': rev.previous_revision_id, 'legacy_entry': rev.legacy_entry_id, 'legacy_lineage_unresolved': bool(not rev.legacy_entry_id and DailyEntry.objects.filter(station=rev.day.station, entry_date=rev.day.trading_date, status='submitted').exists()), 'draft_owner': rev.draft_owner_id or rev.created_by_id, 'correction_reason': rev.correction_reason,
             'equipment_resolution': rev.equipment_resolution_id,
             'handovers': list(rev.handovers.values('id', 'from_user_id', 'to_user_id', 'actor_id', 'reason', 'recorded_at', 'request_key')),
+            'financial_lineage_recoveries': list(rev.financial_lineage_recoveries.values('id', 'source_fact_id', 'fact_id', 'actor_id', 'recorded_at', 'action', 'reason')),
             'notes': rev.notes, 'needs_equipment_review': rev.needs_equipment_review, 'needs_legacy_review': rev.needs_legacy_review, 'equipment_snapshot': rev.equipment_snapshot_id, 'equipment_applicability_known': bool(rev.equipment_snapshot_id or rev.equipment_resolution_id), 'calculation_status': rev.calculation_status, 'calculation_reason': rev.calculation_reason,
             'readings': readings,
             'deliveries': fields(rev.deliveries, ['id', 'tank_id', 'delivery_date', 'purchased', 'received', 'supplier', 'reference']),
             'movements': fields(rev.movements, ['id', 'tank_id', 'kind', 'quantity', 'through_nozzle', 'description']),
-            'financial_facts': fields(rev.financial_facts, ['id', 'classification', 'amount', 'product_type', 'fact_date', 'description', 'reference', 'recipient', 'payment_method']),
+            'revenue_review': review_detail(revenue_review) if revenue_review else None,
+            'financial_facts': [{**row,
+                'lineage_ambiguity_reason': ('A prior source link was not verifiable.' if row['source_link_untrusted'] else 'Historical fact identity was not verifiable.') if row['lineage_ambiguous'] else None,
+                'evidence':list(rev.financial_facts.get(pk=row['id']).evidence.values_list('id', flat=True)),
+                'inherited_evidence': inherited_financial_evidence(rev.financial_facts.get(pk=row['id']))} for row in fields(rev.financial_facts, ['id', 'source_fact_id', 'lineage_ambiguous', 'source_link_untrusted', 'financial_effect', 'classification', 'field_version_id', 'amount', 'product_type', 'fact_date', 'description', 'reference', 'recipient', 'payment_method'])],
             'evidence': list(rev.evidence.values('id', 'reading_id', 'delivery_id', 'financial_fact_id', 'uploaded_by_id', 'uploaded_at', 'sha256'))}
 
 
@@ -142,6 +182,8 @@ class TradingDayView(APIView):
         legacy = DailyEntry.objects.filter(station=station, entry_date=day_value, status='submitted').order_by(F('submitted_at').desc(nulls_last=True), '-id').first()
         for state in statuses.values():
             state['legacy_source'] = legacy.id if legacy and state['official_revision'] is None else None
+        from .financial import pending_reviews
+        statuses['financial']['pending_revenue_reviews'] = len(pending_reviews(station, day_value))
         return Response({'id': day.pk, 'trading_date': day_value, 'deadline': submission_deadline(day_value), 'stages': statuses,
                          'legacy_entries_exist': bool(legacy), 'legacy_entry': legacy.id if legacy else None})
 
@@ -191,6 +233,13 @@ class DraftCreateView(APIView):
             elif not legacy and expected_legacy is not None:
                 raise ValidationError({'legacy_entry': 'No current legacy submission exists for this date.'})
             rev = StageRevision.objects.create(day=day, stage=stage, created_by=request.user, draft_owner=request.user, previous_revision=latest, legacy_entry=legacy, correction_reason=reason)
+            # Preserve every source fact; evidence remains on its immutable source.
+            if stage == 'financial' and latest:
+                for fact in latest.financial_facts.all():
+                    StageFinancialFact.objects.create(revision=rev, source_fact=fact, field_version_id=fact.field_version_id, lineage_ambiguous=fact.lineage_ambiguous, financial_effect=fact.financial_effect,
+                        classification=fact.classification, amount=fact.amount, product_type=fact.product_type,
+                        fact_date=fact.fact_date, description=fact.description, reference=fact.reference,
+                        recipient=fact.recipient, payment_method=fact.payment_method)
         return Response(detail(rev), status=201)
 
 
@@ -237,6 +286,50 @@ class RevisionView(APIView):
                     continue
                 rows = data[field]
                 for item in rows:
+                    if field == 'financial_facts':
+                        from ..models import FinancialFieldVersion
+                        field_id = item.pop('field_version', None)
+                        source_id = item.pop('source_fact', None)
+                        existing_fact = model.objects.filter(pk=item.get('id'), revision=rev).first() if item.get('id') else None
+                        if source_id is not None:
+                            if not existing_fact or existing_fact.source_fact_id != source_id:
+                                raise ValidationError({'financial_facts': 'Existing draft facts cannot be linked or reassigned to a source. Restore historical facts separately.'})
+                        if existing_fact and existing_fact.field_version_id:
+                            if field_id is not None and field_id != existing_fact.field_version_id:
+                                replacement = FinancialFieldVersion.objects.filter(pk=field_id, station=station, current=True, active=True, key=existing_fact.field_version.key).first()
+                                if request.user.role != User.Role.OWNER or not rev.previous_revision_id or not rev.correction_reason.strip() or not replacement:
+                                    raise ValidationError({'financial_facts': 'Only an owner can revise a configured field through a reasoned correction.'})
+                                if 'classification' in item and item['classification'] != replacement.classification:
+                                    raise ValidationError({'financial_facts': 'Classification must match the configured field.'})
+                                item['classification'] = replacement.classification
+                                item['field_version_id'] = replacement.id
+                            elif 'classification' in item and item['classification'] != existing_fact.classification:
+                                raise ValidationError({'financial_facts': 'A configured fact cannot change classification.'})
+                            else:
+                                item['classification'] = existing_fact.classification
+                                item['field_version_id'] = existing_fact.field_version_id
+                        elif existing_fact:
+                            if field_id and request.user.role == User.Role.OWNER and rev.previous_revision_id and rev.correction_reason.strip() and existing_fact.source_fact_id:
+                                replacement = FinancialFieldVersion.objects.filter(pk=field_id, station=station, current=True, active=True).first()
+                                if not replacement or ('classification' in item and item['classification'] != replacement.classification):
+                                    raise ValidationError({'financial_facts': 'Choose an active field with its configured classification.'})
+                                item['classification'] = replacement.classification
+                                item['field_version_id'] = replacement.id
+                            elif field_id or ('classification' in item and item['classification'] != existing_fact.classification):
+                                raise ValidationError({'financial_facts': 'An existing fact cannot change its classification or field identity.'})
+                            else:
+                                item['classification'] = existing_fact.classification
+                                item['field_version_id'] = None
+                        elif field_id:
+                            configured = FinancialFieldVersion.objects.filter(pk=field_id, station=station, current=True, active=True).first()
+                            if not configured or ('classification' in item and item['classification'] != configured.classification):
+                                raise ValidationError({'financial_facts': 'Choose an active field in your station with its configured classification.'})
+                            item['classification'] = configured.classification
+                            item['field_version_id'] = configured.id
+                        elif not item.get('classification'):
+                            raise ValidationError({'financial_facts': 'A classification or configured field is required.'})
+                        else:
+                            item['field_version_id'] = None
                     if 'tank' in item:
                         if not Tank.objects.filter(pk=item['tank'], station=station).exists():
                             raise ValidationError({field: 'Tank is not in your station.'})
@@ -261,6 +354,10 @@ class RevisionView(APIView):
                     raise ValidationError({field: 'Facts with evidence cannot be removed.'})
                 if field == 'financial_facts' and StageEvidence.objects.filter(financial_fact__in=removed).exists():
                     raise ValidationError({field: 'Facts with evidence cannot be removed.'})
+                if field == 'financial_facts' and removed.filter(field_version__isnull=False).exists():
+                    raise ValidationError({field: 'Configured facts must retain their field identity; correct the amount instead.'})
+                if field == 'financial_facts' and removed.filter(source_fact__isnull=False).exists():
+                    raise ValidationError({field: 'Correction facts must retain their source lineage; amend the amount explicitly.'})
                 removed.delete()
             if 'notes' in data:
                 rev.notes = data['notes']
@@ -288,6 +385,8 @@ class SubmissionView(APIView):
             latest = current(rev.day, rev.stage)
             if (latest.id if latest else None) != rev.previous_revision_id:
                 raise ValidationError({'detail': 'Official revision has changed; create a new correction.'})
+            if rev.previous_revision_id and not rev.correction_reason.strip():
+                raise ValidationError({'reason': 'A correction requires an explicit reason.'})
             if rev.stage == 'operational':
                 # Only enforce a dated observed snapshot. Older activation states
                 # cannot be recovered from legacy current-state booleans.
@@ -328,19 +427,18 @@ class SubmissionView(APIView):
                 for row in rows:
                     opening_for(row)
             else:
-                types = list(rev.financial_facts.values_list('classification', flat=True))
-                for name in ('gross_cash_sales', 'actual_remaining_cash'):
-                    if name not in types:
-                        raise ValidationError({'financial_facts': f'At least one {name} is required.'})
-            # Every attached fact must remain retrievable, including optional
-            # delivery, financial and general evidence.
-            for evidence in rev.evidence.all():
-                verify_stored_evidence(evidence)
+                from ..services.financial_submission import validate_financial_submission
+                validate_financial_submission(rev, station)
+            if rev.stage == 'operational':
+                for evidence in rev.evidence.all():
+                    verify_stored_evidence(evidence)
             rev.status = 'submitted'
             rev.submitted_at = timezone.now()
             rev.submitted_by = request.user
             rev.version += 1
             rev.save(update_fields=['status', 'submitted_at', 'submitted_by', 'version', 'equipment_snapshot', 'equipment_resolution'])
+            from ..services.financial_review import capture_review
+            capture_review(rev)
             invalidate_after_revision(rev)
         # Optional downstream processing runs after the facts commit. A failure
         # here cannot undo the completed submission or historical invalidation.
@@ -352,6 +450,44 @@ class SubmissionView(APIView):
                 calculation_status='unavailable', calculation_reason='Downstream processing failed; facts were saved and require review.')
             rev.refresh_from_db()
         return Response(detail(rev))
+
+
+class FinancialLineageRecoveryView(APIView):
+    """Restore missing facts in correction drafts created before lineage support."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, revision_id):
+        class Input(serializers.Serializer):
+            expected_version = serializers.IntegerField(min_value=1)
+            source_fact = serializers.IntegerField(min_value=1)
+        payload = Input(data=request.data); payload.is_valid(raise_exception=True)
+        station = station_for(request.user)
+        with transaction.atomic():
+            Station.objects.select_for_update().get(pk=station.pk)
+            rev = authorized_revision(request, revision_id)
+            if rev.stage != 'financial' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
+                raise Http404
+            source = StageFinancialFact.objects.filter(pk=payload.validated_data['source_fact'], revision_id=rev.previous_revision_id).first()
+            if not source:
+                raise ValidationError({'source_fact': 'Choose a fact from the previous official revision.'})
+            event = FinancialLineageRecovery.objects.filter(revision=rev, source_fact=source, action='restored').select_related('fact').first()
+            if event:
+                if event.fact.revision_id != rev.id or event.fact.source_fact_id != source.id:
+                    raise ValidationError({'source_fact': 'Recorded recovery is inconsistent; owner review is required.'})
+                return Response({**detail(rev), 'lineage_recovery_id': event.pk, 'replayed': True})
+            if rev.status != 'draft':
+                raise Http404
+            if rev.version != payload.validated_data['expected_version']:
+                raise ValidationError({'expected_version': 'Draft has changed; reload it.'})
+            if rev.financial_facts.filter(source_fact=source).exists():
+                raise ValidationError({'source_fact': 'This source is already represented.'})
+            names = ('classification', 'field_version_id', 'amount', 'product_type', 'fact_date', 'description', 'reference', 'recipient', 'payment_method')
+            fact = StageFinancialFact.objects.create(revision=rev, source_fact=source, lineage_ambiguous=source.lineage_ambiguous, financial_effect=source.financial_effect, **{name: getattr(source, name) for name in names})
+            event = FinancialLineageRecovery.objects.create(revision=rev, source_fact=source, fact=fact,
+                actor=request.user, action='restored', reason=rev.correction_reason)
+            rev.version += 1
+            rev.save(update_fields=['version'])
+        return Response({**detail(rev), 'lineage_recovery_id': event.pk, 'replayed': False})
 
 
 class RevisionHistoryView(APIView):
