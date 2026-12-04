@@ -2,7 +2,8 @@
 import logging
 from django.db import transaction
 from django.utils import timezone
-from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, StageRevision, Station
+from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, StageRevision
+from .access import lock_station_for_actor
 from .stages import official_revisions
 from .financial_impact_provenance_v1 import validate_impact
 
@@ -49,7 +50,7 @@ def attach_matching_impact(calculation):
 @transaction.atomic
 def recover_impact(station, record_id, actor):
     """Record one historical result; never alter an official calculation."""
-    Station.objects.select_for_update().get(pk=station.pk)
+    station = lock_station_for_actor(station, actor, owner_only=True)
     record = FinancialAmbiguityResolution.objects.select_related('revision__day', 'impact_operational_revision', 'impact_physical_calculation', 'result_calculation').filter(pk=record_id,station=station).first()
     if not record:
         return None, None, False

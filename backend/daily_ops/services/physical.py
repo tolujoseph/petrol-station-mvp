@@ -8,8 +8,11 @@ from decimal import Decimal, InvalidOperation
 from django.core.exceptions import ValidationError
 from django.core.validators import DecimalValidator
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
-from ..models import PhysicalCalculation, ProductReconciliationSettings, Station, EquipmentSnapshot, TankCapacityAttestation, TankThresholdAttestation
+from ..models import PhysicalCalculation, ProductReconciliationSettings, EquipmentSnapshot, TankCapacityAttestation, TankThresholdAttestation
+from .access import lock_station_for_actor
+from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
 
 ZERO = Decimal('0')
@@ -25,7 +28,11 @@ def serial(value):
     return value
 
 
+@transaction.atomic
 def invalidate(station, day, reason):
+    require_open(station, day, onward=True)
+    from .recalculation_obligations import invalidate_obligations
+    invalidate_obligations(station, day, 'physical', reason)
     from .financial import invalidate as invalidate_financial
     invalidate_financial(station, day, reason)
     PhysicalCalculation.objects.filter(station=station, trading_date__gte=day, current=True).update(
@@ -75,19 +82,21 @@ def calculate(revision):
     reasons = []
     nozzles, pumps, tanks, products, deliveries = [], [], [], [], []
     rows = list(revision.readings.select_related('nozzle__pump', 'tank', 'mapping__tank', 'opening_source__revision__day'))
+    if revision.calculation_reason.startswith('Invalidated by'):
+        from .recalculated_openings import resolve_opening
+        rows = [resolve_opening(reading) for reading in rows]
     nrows = {r.nozzle_id: r for r in rows if r.nozzle_id}
     trows = {r.tank_id: r for r in rows if r.tank_id}
     if not config or revision.needs_equipment_review or revision.needs_legacy_review:
         reasons.append('Equipment applicability or legacy lineage requires owner review.')
     if config and (set(config.nozzle_ids) != set(nrows) or set(config.tank_ids) != set(trows)):
         reasons.append('Readings do not match the dated equipment applicability.')
-    stale_openings = revision.calculation_reason.startswith('Invalidated by')
     by_pump = defaultdict(list)
     for r in nrows.values():
         why = []
         if r.opening is None: why.append('Opening reading is missing.')
         if r.opening_gap: why.append('Intervening trading date is missing.')
-        if stale_openings: why.append('Opening dependency was invalidated by a historical correction.')
+        if getattr(r, '_opening_invalidated', False): why.append('Opening dependency could not be reliably resolved after a historical correction.')
         if (not r.mapping_id or r.mapping.pump_id != r.nozzle.pump_id or r.mapping.tank_id not in trows
                 or r.mapping.effective_from > day or r.mapping.tank.station_id != station.id
                 or r.mapping.tank.product_type != r.nozzle.pump.product_type):
@@ -95,7 +104,7 @@ def calculate(revision):
         movement = r.closing - r.opening if r.opening is not None else None
         if movement is not None and movement < ZERO: why.append('Negative cumulative meter movement; investigate reading or equipment.')
         item = {'nozzle': r.nozzle_id, 'pump': r.nozzle.pump_id, 'reading': r.id, 'opening': r.opening,
-                'closing': r.closing, 'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id,
+                'closing': r.closing, 'opening_derived': hasattr(r, '_opening_invalidated'), 'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id,
                 'verified_opening': r.verified_opening_id, 'mapping': r.mapping_id,
                 'movement': movement, 'status': 'unavailable' if why else 'available', 'reasons': why}
         nozzles.append(item); by_pump[r.nozzle.pump_id].append((r, item))
@@ -133,7 +142,7 @@ def calculate(revision):
         unassigned = any(p['tank'] is None and by_pump[p['pump']][0][0].nozzle.pump.product_type == tank.product_type for p in pumps)
         if r.opening is None: why.append('Opening stock is missing.')
         if r.opening_gap: why.append('Intervening trading date is missing.')
-        if stale_openings: why.append('Opening dependency was invalidated by a historical correction.')
+        if getattr(r, '_opening_invalidated', False): why.append('Opening dependency could not be reliably resolved after a historical correction.')
         if not settings: why.append('Applicable product reconciliation settings are missing.')
         if unassigned or any(p['status'] != 'available' for p in related_pumps): why.append('Pump movement or tank mapping is unavailable.')
         ds, ms = tank_deliveries[tank.id], tank_moves[tank.id]
@@ -156,7 +165,7 @@ def calculate(revision):
         valid = not why
         sales = raw_tank-consumed if valid else None
         chargeable = raw_pump-returned-through if valid else None
-        raw_valid = (r.opening is not None and not r.opening_gap and not stale_openings and not unassigned
+        raw_valid = (r.opening is not None and not r.opening_gap and not getattr(r, '_opening_invalidated', False) and not unassigned
                      and all(p['status'] == 'available' for p in related_pumps) and raw_tank is not None and raw_tank >= ZERO
                      and known and not opening_exceeded and not closing_exceeded)
         raw_diff = raw_pump-raw_tank if raw_valid else None
@@ -165,7 +174,7 @@ def calculate(revision):
         adjusted = expected-chargeable if valid else None
         rate = (chargeable/sales)-Decimal('1') if valid and sales != ZERO else None
         tanks.append({'tank': tank.id, 'product': tank.product_type, 'reading': r.id, 'opening': r.opening,
-            'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id, 'verified_opening': r.verified_opening_id,
+            'opening_derived': hasattr(r, '_opening_invalidated'), 'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id, 'verified_opening': r.verified_opening_id,
             'delivered': received if not invalid_deliveries else None, 'known_delivered_subtotal': received, 'closing': r.closing, 'capacity': capacity, 'capacity_known': known, 'capacity_snapshot': snapshot.id if snapshot and not attestation else None, 'capacity_attestation': attestation.id if attestation else None, 'opening_capacity_exceeded': opening_exceeded, 'closing_capacity_exceeded': closing_exceeded, 'low_stock_threshold': threshold, 'threshold_snapshot': threshold_snapshot.id if threshold_snapshot else None,
             'threshold_attestation': threshold_attestation.id if threshold_attestation else None,
             'low_stock_assessment_reason': 'Historical low-stock threshold is unknown; an owner may attest it.' if threshold is None else None,
@@ -210,13 +219,16 @@ def calculate(revision):
 
 
 @transaction.atomic
-def calculate_day(station, day, actor):
-    Station.objects.select_for_update().get(pk=station.pk)
+def _calculate_day(station, day, actor):
+    station = lock_station_for_actor(station, actor)
+    require_open(station, day)
     revision = official_revisions(station).filter(stage='operational', day__trading_date=day).select_related('day__station', 'equipment_snapshot', 'equipment_resolution').first()
     if not revision:
         raise ValueError('No reviewed official operational submission exists for this date.')
     previous = PhysicalCalculation.objects.filter(station=station, trading_date=day, current=True).first()
     if previous and previous.revision_id == revision.id:
+        from .recalculation_obligations import record_attempt
+        record_attempt(station, day, 'physical', actor, result=previous)
         return previous, False
     payload = calculate(revision)
     if previous:
@@ -225,4 +237,23 @@ def calculate_day(station, day, actor):
     invalidate_financial(station, day, 'Physical calculation changed.')
     result = PhysicalCalculation.objects.create(station=station, revision=revision, trading_date=day,
         calculated_by=actor, status=payload['status'], payload=payload)
+    from .recalculation_obligations import record_attempt
+    record_attempt(station, day, 'physical', actor, result=result)
     return result, True
+
+
+def calculate_day(station, day, actor):
+    try:
+        return _calculate_day(station, day, actor)
+    except (Http404, ClosedAccountingMonth):
+        raise
+    except Exception:
+        import logging
+        try:
+            from .recalculation_obligations import record_attempt
+            record_attempt(station, day, 'physical', actor, failure='Physical calculation failed; retry later.')
+        except (Http404, ClosedAccountingMonth):
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to record physical calculation failure')
+        raise

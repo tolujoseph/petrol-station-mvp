@@ -1,5 +1,18 @@
 
 from django.urls import path
+from .session import LoginView, LogoutView
+from .access_admin import OrganizationsView, AttachStationView, StationAccessView, OrganizationMemberDeactivateView, OrganizationStateView
+from .security import SecurityEventsView, PlatformSecurityEventsView, SecurityMonitoringView
+from .alerts import AlertListView, AlertReviewView, NotificationRecipientView, NotificationOutboxView
+from .month_closure import MonthClosureView
+from .recalculation import RecalculationRangeView
+from .report_export import PeriodReportExportView
+from .period_reports import PeriodReportView
+from .oversight import DailyOversightView
+from .audit_export import AuditExportView
+from .raw_export import RawFactsExportView
+from .bank_evidence import BankEvidenceUploadView, BankEvidenceDownloadView, BankEvidenceRecoveryView
+from .banking import BankDepositView, BankReconciliationView, BankingCalendarView, BankVerificationView, BankObligationsView
 from .financial import FinancialView, FinancialFieldView, FinancialCorrectionReviewView
 from .financial_resolution import FinancialAmbiguityResolutionView, FinancialResolutionImpactRecoveryView
 from .physical import PhysicalView, InventoryView, CapacityAttestationView, ThresholdAttestationView
@@ -9,6 +22,7 @@ from .stages import TradingDayView, DraftCreateView, RevisionView, SubmissionVie
 from .views import (
     CsrfTokenView,
     CurrentUserView,
+    AuthorizedStationsView,
     DailyEntryCreateView,
     DailyEntryDetailView,
     DailyResultListView,
@@ -24,6 +38,38 @@ from .views import (
 )
 
 urlpatterns = [
+    path("auth/login/", LoginView.as_view()),
+    path("auth/logout/", LogoutView.as_view()),
+    path('security/organizations/<int:organization_id>/state/', OrganizationStateView.as_view()),
+    path('security/organizations/<int:organization_id>/members/<int:user_id>/deactivate/', OrganizationMemberDeactivateView.as_view()),
+    path('auth/organizations/', OrganizationsView.as_view()),
+    path('security/organizations/', OrganizationsView.as_view()),
+    path('security/organizations/<int:organization_id>/stations/<int:station_id>/attach/', AttachStationView.as_view()),
+    path('security/stations/<int:station_id>/access/', StationAccessView.as_view()),
+    path('station/security-events/', SecurityEventsView.as_view()),
+    path('security/events/', PlatformSecurityEventsView.as_view()),
+    path('security/monitor/', SecurityMonitoringView.as_view()),
+    path('auth/stations/', AuthorizedStationsView.as_view()),
+    path('station/exports/business-audit/', AuditExportView.as_view()),
+    path('station/exports/period-report/', PeriodReportExportView.as_view()),
+    path('station/reports/periods/', PeriodReportView.as_view()),
+    path('station/alerts/', AlertListView.as_view()),
+    path('station/alerts/<int:alert_id>/review/', AlertReviewView.as_view()),
+    path('station/notification-recipients/', NotificationRecipientView.as_view()),
+    path('station/notification-outbox/', NotificationOutboxView.as_view()),
+    path('station/accounting-months/<str:month>/', MonthClosureView.as_view()),
+    path('station/banking-obligations/', BankObligationsView.as_view()),
+    path('station/bank-deposits/<int:deposit_id>/evidence/', BankEvidenceUploadView.as_view()),
+    path('station/bank-evidence/<int:evidence_id>/', BankEvidenceDownloadView.as_view()),
+    path('station/bank-evidence/<int:evidence_id>/recover/', BankEvidenceRecoveryView.as_view()),
+    path('station/recalculate/', RecalculationRangeView.as_view()),
+    path('station/oversight/daily/', DailyOversightView.as_view()),
+    path('station/exports/submitted-facts/', RawFactsExportView.as_view()),
+    path('station/banking-calendar/', BankingCalendarView.as_view()),
+    path('trading-days/<str:trading_date>/bank-reconciliation/verify/', BankVerificationView.as_view()),
+    path('trading-days/<str:trading_date>/bank-reconciliation/', BankReconciliationView.as_view()),
+    path('station/bank-deposits/', BankDepositView.as_view()),
+    path('station/bank-deposits/<int:deposit_id>/', BankDepositView.as_view()),
     path('trading-days/<str:trading_date>/financial-ambiguity-resolutions/', FinancialAmbiguityResolutionView.as_view()),
     path('station/financial-ambiguity-resolutions/<int:resolution_id>/recover-impact/', FinancialResolutionImpactRecoveryView.as_view()),
     path('trading-days/<str:trading_date>/financial-reconciliation/', FinancialView.as_view()),

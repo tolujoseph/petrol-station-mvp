@@ -9,14 +9,15 @@ from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import FinancialAmbiguityResolution, FinancialCalculation, StageFinancialFact, StageRevision, Station
+from ..models import FinancialAmbiguityResolution, FinancialCalculation, StageFinancialFact, StageRevision
 from ..services.financial import calculate_day
 from ..services.financial_review import capture_review
 from ..services.stages import official_revisions, invalidate_after_revision
 from ..services.financial_submission import validate_financial_submission
 from ..services.financial_impact import capture_impact, recover_impact, verified_impact, UNVERIFIED_REASON
 from ..services.financial_impact_provenance_v1 import validate_impact
-from .foundation import station_for, query_date
+from ..services.month_closure import ClosedAccountingMonth
+from .foundation import lock_authorized_station, station_for, query_date
 from .stages import detail as stage_detail
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ class FinancialAmbiguityResolutionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station, day = station_for(request.user, write=True), query_date(trading_date)
+        station, day = station_for(request.user, request=request, write=True), query_date(trading_date)
         rows = FinancialAmbiguityResolution.objects.filter(station=station, revision__day__trading_date=day).order_by('-id')
         if request.query_params.get('history') == 'true': return Response([resolution_detail(row) for row in rows])
         rev = official_revisions(station).filter(stage='financial',day__trading_date=day).first()
@@ -68,20 +69,22 @@ class FinancialAmbiguityResolutionView(APIView):
                          'resolutions':[resolution_detail(row) for row in rows]})
 
     def post(self, request, trading_date):
-        station, day = station_for(request.user, write=True), query_date(trading_date)
+        station, day = station_for(request.user, request=request, write=True), query_date(trading_date)
         inp = ResolutionInput(data=request.data); inp.is_valid(raise_exception=True)
         data = inp.validated_data
         decisions = sorted(data['decisions'], key=lambda row: row['fact_id'])
         body = {'date':day.isoformat(), 'expected_revision':data['expected_revision'], 'reason':data['reason'], 'decisions':decisions}
         fingerprint = hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',', ':')).encode()).hexdigest()
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             existing = FinancialAmbiguityResolution.objects.filter(station=station,request_key=data['idempotency_key']).first()
             if existing:
                 if existing.actor_id != request.user.id or existing.fingerprint != fingerprint:
                     raise serializers.ValidationError({'idempotency_key':'Key already belongs to a different request.'})
                 record, created = existing, False
             else:
+                from ..services.month_closure import require_open
+                require_open(station, day, onward=True)
                 previous = official_revisions(station).filter(stage='financial',day__trading_date=day).select_related('day').first()
                 if not previous or previous.pk != data['expected_revision']:
                     raise serializers.ValidationError({'expected_revision':'Official financial submission changed; reload it.'})
@@ -145,6 +148,10 @@ class FinancialAmbiguityResolutionView(APIView):
                 else:
                     record.refresh_from_db()
                     outcome = {'status':calculation.status,'id':calculation.id}
+            except ClosedAccountingMonth as exc:
+                outcome = {'status': 'blocked_closed_period', 'reason': str(exc.detail)}
+            except Http404:
+                outcome = {'status': 'unavailable', 'reason': 'Station access changed after the resolution was saved.'}
             except Exception:
                 logger.exception('Financial recalculation after ambiguity resolution failed')
                 outcome = {'status':'unavailable','reason':'Resolution was saved; retry financial recalculation.'}
@@ -158,7 +165,7 @@ class FinancialResolutionImpactRecoveryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, resolution_id):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         record, result, created = recover_impact(station, resolution_id, request.user)
         if not record:
             raise Http404

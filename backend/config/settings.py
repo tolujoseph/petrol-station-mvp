@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+from ipaddress import ip_network
 from pathlib import Path
 import os
 
@@ -62,12 +63,16 @@ INSTALLED_APPS = [
 AUTH_USER_MODEL = "daily_ops.User"
 
 MIDDLEWARE = [
+    'config.proxy.TrustedProxyTLSMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'daily_ops.security_middleware.SecurityAuditMiddleware',
+    'daily_ops.access_middleware.StationContextMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -98,9 +103,27 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': os.environ.get('DJANGO_SQLITE_PATH', BASE_DIR / 'db.sqlite3'),
     }
 }
+
+if os.environ.get('DJANGO_DB_ENGINE', 'sqlite').lower() == 'postgresql':
+    database_name = os.environ.get('DJANGO_DB_NAME', '')
+    database_user = os.environ.get('DJANGO_DB_USER', '')
+    if not database_name or not database_user:
+        raise ValueError('DJANGO_DB_NAME and DJANGO_DB_USER are required for PostgreSQL.')
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': database_name,
+        'USER': database_user,
+        'PASSWORD': os.environ.get('DJANGO_DB_PASSWORD', ''),
+        'HOST': os.environ.get('DJANGO_DB_HOST', ''),
+        'PORT': os.environ.get('DJANGO_DB_PORT', ''),
+        'CONN_MAX_AGE': int(os.environ.get('DJANGO_DB_CONN_MAX_AGE', '0')),
+        'OPTIONS': {'sslmode': os.environ.get('DJANGO_DB_SSLMODE', 'prefer' if DEBUG else 'require')},
+    }
+elif os.environ.get('DJANGO_DB_ENGINE', 'sqlite').lower() != 'sqlite':
+    raise ValueError('DJANGO_DB_ENGINE must be sqlite or postgresql.')
 
 
 # Password validation
@@ -137,7 +160,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = Path(os.environ.get('DJANGO_STATIC_ROOT', BASE_DIR / 'staticfiles'))
 
 
 # Email
@@ -149,6 +173,23 @@ MAILERS = {
     },
 }
 
+SMTP_HOST = os.environ.get('DJANGO_SMTP_HOST')
+if SMTP_HOST:
+    smtp_ssl = os.environ.get('DJANGO_SMTP_SSL', '').lower() == 'true'
+    MAILERS['default'] = {
+        'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
+        'OPTIONS': {
+            'host': SMTP_HOST,
+            'port': int(os.environ.get('DJANGO_SMTP_PORT', '465' if smtp_ssl else '587')),
+            'username': os.environ.get('DJANGO_SMTP_USER'),
+            'password': os.environ.get('DJANGO_SMTP_PASSWORD'),
+            'use_tls': not smtp_ssl,
+            'use_ssl': smtp_ssl,
+            'timeout': 15,
+        },
+    }
+DEFAULT_FROM_EMAIL = os.environ.get('DJANGO_FROM_EMAIL', 'webmaster@localhost')
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.SessionAuthentication",
@@ -158,19 +199,81 @@ REST_FRAMEWORK = {
     ],
 }
 
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-]
+CORS_ALLOWED_ORIGINS = [value.strip() for value in os.environ.get(
+    'DJANGO_CORS_ORIGINS', 'http://localhost:5173' if DEBUG else '').split(',') if value.strip()]
 
 CORS_ALLOW_CREDENTIALS = True
+from corsheaders.defaults import default_headers
+CORS_ALLOW_HEADERS = (*default_headers, 'x-station-id')
+CORS_EXPOSE_HEADERS = ['X-Request-ID', 'X-Security-Audit', 'Content-Disposition']
 
-CSRF_TRUSTED_ORIGINS = [
-    "http://localhost:5173",
-]
+CSRF_TRUSTED_ORIGINS = [value.strip() for value in os.environ.get(
+    'DJANGO_CSRF_TRUSTED_ORIGINS', 'http://localhost:5173' if DEBUG else '').split(',') if value.strip()]
 
 LOGIN_REDIRECT_URL = "/api/auth/me/"
 LOGOUT_REDIRECT_URL = "/api/auth/me/"
 
 # Local media storage for development.
 MEDIA_URL = "/media/"
-MEDIA_ROOT = BASE_DIR / "media"
+MEDIA_ROOT = Path(os.environ.get('DJANGO_MEDIA_ROOT', BASE_DIR / 'media'))
+EVIDENCE_HEALTH_OBJECT = os.environ.get('DJANGO_EVIDENCE_HEALTH_OBJECT', '')
+FILE_UPLOAD_PERMISSIONS = 0o600
+FILE_UPLOAD_DIRECTORY_PERMISSIONS = 0o700
+STORAGES = {
+    'default': {'BACKEND': os.environ.get('DJANGO_STORAGE_BACKEND', 'django.core.files.storage.FileSystemStorage')},
+    'staticfiles': {'BACKEND': (
+        'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
+        else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+    )},
+}
+
+if evidence_bucket := os.environ.get('DJANGO_EVIDENCE_BUCKET'):
+    STORAGES['default'] = {
+        'BACKEND': 'storages.backends.gcloud.GoogleCloudStorage',
+        'OPTIONS': {'bucket_name': evidence_bucket, 'default_acl': None, 'file_overwrite': False},
+    }
+
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SECURE_SSL_REDIRECT = not DEBUG
+SECURE_REDIRECT_EXEMPT = [r'^health/(live|ready)/$']
+SECURE_HSTS_SECONDS = 0 if DEBUG else 31536000
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG and os.environ.get('DJANGO_HSTS_INCLUDE_SUBDOMAINS', '').lower() == 'true'
+SECURE_HSTS_PRELOAD = not DEBUG and os.environ.get('DJANGO_HSTS_PRELOAD', '').lower() == 'true'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_PROXY_SSL_HEADER = None
+if os.environ.get('DJANGO_TRUST_PROXY_SSL_HEADER', '').lower() == 'true':
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# Forwarded client addresses are trusted only from these explicitly configured CIDR ranges.
+SECURITY_TRUSTED_PROXIES = [item.strip() for item in os.environ.get("SECURITY_TRUSTED_PROXIES", "").split(",") if item.strip()]
+for network in SECURITY_TRUSTED_PROXIES:
+    ip_network(network, strict=False)
+if SECURE_PROXY_SSL_HEADER and not SECURITY_TRUSTED_PROXIES:
+    raise ValueError('Configure SECURITY_TRUSTED_PROXIES before trusting the forwarded TLS signal.')
+
+SECURITY_LOGIN_ATTEMPT_LIMIT = int(os.environ.get("SECURITY_LOGIN_ATTEMPT_LIMIT", "10"))
+SECURITY_LOGIN_WINDOW_SECONDS = int(os.environ.get("SECURITY_LOGIN_WINDOW_SECONDS", "300"))
+SECURITY_MONITOR_WINDOW_MINUTES = int(os.environ.get("SECURITY_MONITOR_WINDOW_MINUTES", "15"))
+SECURITY_MONITOR_THRESHOLD = int(os.environ.get("SECURITY_MONITOR_THRESHOLD", "5"))
+SECURITY_EXPORT_LIMIT_PER_HOUR = int(os.environ.get('SECURITY_EXPORT_LIMIT_PER_HOUR', '60'))
+SECURITY_AUDIT_RETENTION_DAYS = int(os.environ.get('SECURITY_AUDIT_RETENTION_DAYS', '365'))
+
+if os.environ.get('DJANGO_PRODUCTION', '').lower() == 'true':
+    if DEBUG or len(SECRET_KEY) < 50 or not os.environ.get('DJANGO_ALLOWED_HOSTS'):
+        raise ValueError('Production requires debug off, a strong secret key and explicit allowed hosts.')
+    if DATABASES['default']['ENGINE'] != 'django.db.backends.postgresql':
+        raise ValueError('Production requires PostgreSQL.')
+    if not (evidence_bucket and EVIDENCE_HEALTH_OBJECT):
+        raise ValueError('Production requires a private evidence bucket and a health sentinel.')
+    if DATABASES['default']['OPTIONS']['sslmode'] not in ('require', 'verify-ca', 'verify-full'):
+        raise ValueError('Production requires encrypted PostgreSQL transport.')
+
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {'safe_json': {'()': 'config.structured_logging.SafeJsonFormatter'}},
+    'handlers': {'daily_ops_console': {'class': 'logging.StreamHandler', 'formatter': 'safe_json'}},
+    'loggers': {'daily_ops': {'handlers': ['daily_ops_console'], 'level': os.environ.get('DJANGO_LOG_LEVEL', 'INFO'), 'propagate': False}},
+}

@@ -4,10 +4,10 @@ from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import FinancialCalculation, FinancialFieldVersion, FinancialCorrectionReview, Station
+from ..models import FinancialCalculation, FinancialFieldVersion, FinancialCorrectionReview
 from ..services.financial import calculate_day
 from ..services.financial_review import review_detail
-from .foundation import station_for, query_date
+from .foundation import lock_authorized_station, station_for, query_date
 from .stages import FinancialInput
 
 
@@ -31,7 +31,7 @@ class FinancialCorrectionReviewView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, review_id=None):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         rows = FinancialCorrectionReview.objects.filter(revision__day__station=station).select_related('revision__day').order_by('-submitted_at', '-id')
         if review_id is not None:
             row = rows.filter(pk=review_id).first()
@@ -44,14 +44,14 @@ class FinancialCorrectionReviewView(APIView):
 
     def post(self, request, review_id=None):
         from django.utils import timezone
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         if review_id is None:
             raise serializers.ValidationError({'detail': 'Specify a review ID.'})
         class Input(serializers.Serializer):
             note = serializers.CharField(allow_blank=False, trim_whitespace=True)
         data = Input(data=request.data); data.is_valid(raise_exception=True)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             row = FinancialCorrectionReview.objects.select_related('revision__day').filter(pk=review_id, revision__day__station=station).first()
             if not row: raise Http404
             if row.reviewed_at:
@@ -68,13 +68,13 @@ class FinancialCorrectionReviewView(APIView):
 class FinancialView(APIView):
     permission_classes = [IsAuthenticated]
     def get(self, request, trading_date):
-        station, day = station_for(request.user), query_date(trading_date)
+        station, day = station_for(request.user, request=request), query_date(trading_date)
         rows = FinancialCalculation.objects.filter(station=station, trading_date=day).order_by('-id')
         if request.query_params.get('history') == 'true': return Response([detail(r) for r in rows])
         row = rows.filter(current=True).first()
         return Response(detail(row) if row else {'trading_date':day,'status':'unavailable','reason':'Financial calculation has not been run or was invalidated.', 'pending_revenue_reviews':pending_reviews(station, day)})
     def post(self, request, trading_date):
-        station, day = station_for(request.user), query_date(trading_date)
+        station, day = station_for(request.user, request=request), query_date(trading_date)
         try: row, created = calculate_day(station, day, request.user)
         except ValueError as exc: raise serializers.ValidationError({'detail':str(exc)})
         return Response(detail(row), status=201 if created else 200)
@@ -95,16 +95,16 @@ def field_detail(obj):
 class FinancialFieldView(APIView):
     permission_classes = [IsAuthenticated]
     def get(self, request, key=None):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         rows = FinancialFieldVersion.objects.filter(station=station)
         if key: rows = rows.filter(key=key)
         elif request.query_params.get('history') != 'true': rows = rows.filter(current=True)
         return Response([field_detail(r) for r in rows.order_by('-id')])
     def post(self, request, key=None):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         inp = FieldInput(data=request.data); inp.is_valid(raise_exception=True); values = inp.validated_data
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             previous = FinancialFieldVersion.objects.filter(station=station,key=key,current=True).first() if key else None
             if key and not previous: raise Http404
             if previous:

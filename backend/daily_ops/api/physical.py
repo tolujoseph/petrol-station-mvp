@@ -9,7 +9,8 @@ from ..models import PhysicalCalculation, StageReading, Tank, TankReading
 from ..services.querysets import official_daily_entry_ids
 from ..services.physical import calculate_day, capacity_for, threshold_for
 from ..services.stages import official_revisions
-from .foundation import query_date, station_for
+from .business_dates import BusinessDateField
+from .foundation import lock_authorized_station, query_date, station_for
 
 
 def detail(row):
@@ -23,7 +24,7 @@ class PhysicalView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station, day = station_for(request.user), query_date(trading_date)
+        station, day = station_for(request.user, request=request), query_date(trading_date)
         rows = PhysicalCalculation.objects.filter(station=station, trading_date=day).order_by('-id')
         if request.query_params.get('history') == 'true':
             return Response([detail(row) for row in rows])
@@ -35,7 +36,7 @@ class PhysicalView(APIView):
                          'reason': 'Physical calculation has not been run or was invalidated.' if submitted else 'No reviewed official operational submission.'})
 
     def post(self, request, trading_date):
-        station, day = station_for(request.user), query_date(trading_date)
+        station, day = station_for(request.user, request=request), query_date(trading_date)
         try:
             row, created = calculate_day(station, day, request.user)
         except ValueError as exc:
@@ -47,7 +48,7 @@ class InventoryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         today = timezone.localdate(timezone=ZoneInfo('Africa/Lagos'))
         official = official_revisions(station).filter(stage='operational', day__trading_date__lte=today)
         superseded = official_revisions(station, include_unreviewed=True).filter(stage='operational').values('day__trading_date')
@@ -134,7 +135,7 @@ class CapacityAttestationView(APIView):
     def get(self, request, tank_id):
         from django.http import Http404
         from ..models import TankCapacityAttestation
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if not Tank.objects.filter(pk=tank_id, station=station).exists():
             raise Http404
         return Response(list(TankCapacityAttestation.objects.filter(tank_id=tank_id).order_by('-id').values(
@@ -144,11 +145,11 @@ class CapacityAttestationView(APIView):
         from django.db import transaction
         from django.http import Http404
         from rest_framework import serializers
-        from ..models import Station, TankCapacityAttestation
+        from ..models import TankCapacityAttestation
         from ..services.physical import invalidate
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         class Input(serializers.Serializer):
-            trading_date = serializers.DateField()
+            trading_date = BusinessDateField()
             capacity = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.01'))
             reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
             expected_revision = serializers.IntegerField(min_value=1, allow_null=True, required=False)
@@ -156,7 +157,9 @@ class CapacityAttestationView(APIView):
         data.is_valid(raise_exception=True)
         values = data.validated_data
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
+            from ..services.month_closure import require_open
+            require_open(station, values['trading_date'], onward=True)
             tank = Tank.objects.filter(pk=tank_id, station=station).first()
             if not tank:
                 raise Http404
@@ -176,7 +179,7 @@ class ThresholdAttestationView(APIView):
     def get(self, request, tank_id):
         from django.http import Http404
         from ..models import TankThresholdAttestation
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if not Tank.objects.filter(pk=tank_id, station=station).exists():
             raise Http404
         return Response(list(TankThresholdAttestation.objects.filter(tank_id=tank_id).order_by('-id').values(
@@ -186,18 +189,20 @@ class ThresholdAttestationView(APIView):
         from django.db import transaction
         from django.http import Http404
         from rest_framework import serializers
-        from ..models import Station, TankThresholdAttestation
+        from ..models import TankThresholdAttestation
         from ..services.physical import invalidate
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         class Input(serializers.Serializer):
-            trading_date = serializers.DateField()
+            trading_date = BusinessDateField()
             threshold = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
             reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
             expected_revision = serializers.IntegerField(min_value=1, allow_null=True, required=False)
         data = Input(data=request.data); data.is_valid(raise_exception=True)
         values = data.validated_data
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
+            from ..services.month_closure import require_open
+            require_open(station, values['trading_date'], onward=True)
             tank = Tank.objects.filter(pk=tank_id, station=station).first()
             if not tank: raise Http404
             latest = TankThresholdAttestation.objects.filter(tank=tank, trading_date=values['trading_date']).order_by('-id').first()

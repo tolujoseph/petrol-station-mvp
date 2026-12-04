@@ -14,7 +14,6 @@ from django.db.models import Q
 from django.http import FileResponse, Http404
 from django.middleware.csrf import get_token
 from django.utils import timezone
-from django.utils.dateparse import parse_date
 
 from rest_framework import status
 from rest_framework.exceptions import APIException, ValidationError
@@ -42,7 +41,9 @@ from ..services.calculations import MissingOpeningError, resolve_price
 from ..services.querysets import official_daily_entry_ids
 from ..services.invalidation import invalidate_downstream_results
 from .permissions import IsManager
-from .foundation import protect_results
+from ..services.access import platform_admin
+from .business_dates import inclusive_dates, query_date
+from .foundation import lock_authorized_station, protect_results, station_for
 from .serializers import (
     DailyEntrySerializer,
     DailyResultSerializer,
@@ -85,27 +86,57 @@ class CurrentUserView(APIView):
 
     def get(self, request):
         user = request.user
+        station = None
+        if user.station_id or request.headers.get('X-Station-ID'):
+            try: station = station_for(user, request=request, review=True)
+            except Http404:
+                if request.headers.get('X-Station-ID'): raise
 
+        has_platform_access = platform_admin(user)
         return Response({
             "id": user.id,
             "username": user.username,
             "role": user.role,
-            "station": user.station.name if user.station else None,
-            "station_id": user.station_id,
+            "station": station.name if station else None,
+            "station_id": station.id if station else None,
+            "organization_id": station.organization_id if station else None,
+            "platform_capabilities": {
+                "access_administration": has_platform_access,
+                "security_audit": has_platform_access,
+                "security_monitoring": has_platform_access,
+            },
         })
+
+
+class AuthorizedStationsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from ..models import Station
+        user = request.user
+        if not user.is_active or user.role not in (User.Role.OWNER, User.Role.MANAGER, User.Role.SUPERVISOR):
+            raise Http404
+        assigned = Station.objects.filter(organization__active=True,
+            organization__memberships__user=user, organization__memberships__active=True,
+            organization__memberships__role=user.role, assignments__user=user,
+            assignments__active=True, assignments__role=user.role).distinct()
+        rows = list(assigned.order_by('id').values('id','name','organization_id'))
+        if user.station_id and user.station.organization_id is None:
+            rows.append({'id':user.station_id,'name':user.station.name,'organization_id':None})
+        return Response({'stations':rows})
 
 
 class StationEquipmentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             return Response(
                 {"detail": "Your account is not assigned to a station."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        station = request.user.station
+        station = station_for(request.user, request=request)
 
         pumps = Pump.objects.filter(station=station, active=True)
         tanks = Tank.objects.filter(station=station, active=True)
@@ -121,23 +152,23 @@ class StationProductSettingsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id or request.user.role not in {
+        if not station_for(request.user, request=request).id or request.user.role not in {
             User.Role.MANAGER, User.Role.OWNER
         }:
             raise Http404("Settings not found.")
         settings_rows = ProductSettings.objects.filter(
-            station=request.user.station
+            station=station_for(request.user, request=request)
         ).order_by("-effective_from", "product_type")
         if request.query_params.get('history') == 'raw':
             return Response(ProductSettingsSerializer(settings_rows, many=True).data)
         from ..models import ProductPrice
         legacy = {(r.product_type, r.effective_from): r for r in settings_rows}
-        price_dates = ProductPrice.objects.filter(station=request.user.station, is_current=True).values_list('product_type', 'effective_from')
+        price_dates = ProductPrice.objects.filter(station=station_for(request.user, request=request), is_current=True).values_list('product_type', 'effective_from')
         keys = set(legacy) | set(price_dates)
         rows = []
         for product, day in sorted(keys, key=lambda item: (item[1], item[0]), reverse=True):
-            selling = resolve_price(request.user.station, product, ProductPrice.Kind.SELLING, day)
-            landing = resolve_price(request.user.station, product, ProductPrice.Kind.LANDING, day)
+            selling = resolve_price(station_for(request.user, request=request), product, ProductPrice.Kind.SELLING, day)
+            landing = resolve_price(station_for(request.user, request=request), product, ProductPrice.Kind.LANDING, day)
             row = legacy.get((product, day))
             rows.append({'id': row.id if row else None, 'product_type': product, 'effective_from': day.isoformat(),
                          'selling_price': str(selling['amount']) if selling['amount'] is not None else None,
@@ -146,12 +177,12 @@ class StationProductSettingsView(APIView):
         return Response(rows)
 
     def post(self, request):
-        if not request.user.station_id or request.user.role != User.Role.OWNER:
+        if not station_for(request.user, request=request).id or request.user.role != User.Role.OWNER:
             raise Http404("Settings not found.")
         serializer = ProductSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         duplicate = ProductSettings.objects.filter(
-            station=request.user.station,
+            station=station_for(request.user, request=request),
             product_type=serializer.validated_data["product_type"],
             effective_from=serializer.validated_data["effective_from"],
         ).exists()
@@ -161,10 +192,12 @@ class StationProductSettingsView(APIView):
             })
         try:
             with transaction.atomic():
-                from ..models import Station, ProductPrice
-                Station.objects.select_for_update().get(pk=request.user.station_id)
-                protect_results(request.user.station, serializer.validated_data['effective_from'], include_physical=False)
-                instance = serializer.save(station=request.user.station)
+                from ..models import ProductPrice
+                lock_authorized_station(request, station_for(request.user, request=request), write=True)
+                from ..services.month_closure import require_open
+                require_open(station_for(request.user, request=request), serializer.validated_data['effective_from'], onward=True)
+                protect_results(station_for(request.user, request=request), serializer.validated_data['effective_from'], include_physical=False)
+                instance = serializer.save(station=station_for(request.user, request=request))
                 from ..services.financial import invalidate as invalidate_financial
                 invalidate_financial(instance.station, instance.effective_from, f'Invalidated by legacy price settings {instance.pk}.')
                 for kind, amount in [('selling', instance.selling_price), ('landing', instance.landing_cost)]:
@@ -179,22 +212,22 @@ class StationReconciliationSettingsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id or request.user.role not in {
+        if not station_for(request.user, request=request).id or request.user.role not in {
             User.Role.MANAGER, User.Role.OWNER
         }:
             raise Http404("Settings not found.")
         settings_rows = ReconciliationSettings.objects.filter(
-            station=request.user.station
+            station=station_for(request.user, request=request)
         ).order_by("-effective_from")
         return Response(ReconciliationSettingsSerializer(settings_rows, many=True).data)
 
     def post(self, request):
-        if not request.user.station_id or request.user.role != User.Role.OWNER:
+        if not station_for(request.user, request=request).id or request.user.role != User.Role.OWNER:
             raise Http404("Settings not found.")
         serializer = ReconciliationSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         duplicate = ReconciliationSettings.objects.filter(
-            station=request.user.station,
+            station=station_for(request.user, request=request),
             effective_from=serializer.validated_data["effective_from"],
         ).exists()
         if duplicate:
@@ -203,10 +236,11 @@ class StationReconciliationSettingsView(APIView):
             })
         try:
             with transaction.atomic():
-                from ..models import Station
-                Station.objects.select_for_update().get(pk=request.user.station_id)
-                protect_results(request.user.station, serializer.validated_data['effective_from'])
-                instance = serializer.save(station=request.user.station)
+                lock_authorized_station(request, station_for(request.user, request=request), write=True)
+                from ..services.month_closure import require_open
+                require_open(station_for(request.user, request=request), serializer.validated_data['effective_from'], onward=True)
+                protect_results(station_for(request.user, request=request), serializer.validated_data['effective_from'])
+                instance = serializer.save(station=station_for(request.user, request=request))
         except IntegrityError:
             raise ValidationError({'effective_from': 'Reconciliation settings already exist for this effective date.'})
         return Response(ReconciliationSettingsSerializer(instance).data, status=status.HTTP_201_CREATED)
@@ -217,9 +251,9 @@ class DailyEntryCreateView(APIView):
 
     def get(self, request):
         """List the authenticated manager's resumable drafts."""
-        if not request.user.station_id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
+        if not station_for(request.user, request=request).id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
             raise Http404
-        drafts = DailyEntry.objects.filter(station=request.user.station)
+        drafts = DailyEntry.objects.filter(station=station_for(request.user, request=request))
         if request.user.role == User.Role.MANAGER:
             drafts = drafts.filter(manager=request.user, status=DailyEntry.Status.DRAFT)
         drafts = drafts.order_by('-created_at')
@@ -281,9 +315,9 @@ class DailyEntryDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get_entry(self, request, entry_id):
-        if not request.user.station_id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
+        if not station_for(request.user, request=request).id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
             raise Http404
-        entries = DailyEntry.objects.filter(id=entry_id, station=request.user.station)
+        entries = DailyEntry.objects.filter(id=entry_id, station=station_for(request.user, request=request))
         if request.user.role == User.Role.MANAGER:
             entries = entries.filter(manager=request.user)
         entry = entries.first()
@@ -424,7 +458,7 @@ class EvidenceImageView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_type, evidence_id):
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             raise Http404("Evidence not found.")
 
         if evidence_type == "pump":
@@ -432,7 +466,7 @@ class EvidenceImageView(APIView):
                 "pump_reading__daily_entry"
             ).filter(
                 id=evidence_id,
-                pump_reading__daily_entry__station=request.user.station,
+                pump_reading__daily_entry__station=station_for(request.user, request=request),
             ).first()
 
             entry = evidence.pump_reading.daily_entry if evidence else None
@@ -442,7 +476,7 @@ class EvidenceImageView(APIView):
                 "tank_reading__daily_entry"
             ).filter(
                 id=evidence_id,
-                tank_reading__daily_entry__station=request.user.station,
+                tank_reading__daily_entry__station=station_for(request.user, request=request),
             ).first()
 
             entry = evidence.tank_reading.daily_entry if evidence else None
@@ -467,17 +501,7 @@ class EvidenceImageView(APIView):
 
 
 def parse_report_date(value, field_name):
-    try:
-        parsed_date = parse_date(value)
-    except ValueError:
-        parsed_date = None
-
-    if parsed_date is None:
-        raise ValidationError({
-            field_name: "Use a valid date in YYYY-MM-DD format."
-        })
-
-    return parsed_date
+    return query_date(value, field_name)
 
 
 def report_date_bounds(query_params):
@@ -559,13 +583,11 @@ def report_completeness(entries, start_date, end_date):
         submitted_dates = {entry.entry_date for entry in entries}
         missing_count = (end_date - start_date).days + 1 - len(submitted_dates)
         missing_dates = []
-        day = start_date
-        while day <= end_date and len(missing_dates) < min(missing_count, 366):
+        for day in inclusive_dates(start_date, end_date):
+            if len(missing_dates) >= min(missing_count, 366):
+                break
             if day not in submitted_dates:
                 missing_dates.append(day.isoformat())
-            if day == end_date:
-                break
-            day += timedelta(days=1)
         truncated = missing_count > len(missing_dates)
     complete = False if missing_calculations or missing_count else (True if missing_count == 0 else None)
     return {
@@ -657,9 +679,9 @@ class DailyResultListView(APIView):
             })
 
         start_date, end_date = report_date_bounds(request.query_params)
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             return Response({'group_by': group_by, 'results': [], 'completeness': None})
-        entries = official_report_entries(request.user.station, request.query_params)
+        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
         results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result')]
         completeness = report_completeness(entries, start_date, end_date)
 
@@ -701,9 +723,9 @@ class DiscrepancyReportView(APIView):
 
     def get(self, request):
         start_date, end_date = report_date_bounds(request.query_params)
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             return Response({'results': [], 'completeness': None})
-        entries = official_report_entries(request.user.station, request.query_params)
+        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
         results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result') and (entry.result.physical_difference != 0 or entry.result.financial_difference != 0)]
         return Response({'results': DailyResultSerializer(results, many=True).data,
                          'completeness': report_completeness(entries, start_date, end_date)})

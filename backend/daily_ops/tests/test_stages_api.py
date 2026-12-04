@@ -7,7 +7,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 from daily_ops.models import (DailyEntry, DailyResult, EquipmentSnapshot, Nozzle, Pump, PumpTankMapping, StageEvidence,
@@ -584,6 +584,14 @@ class StageAPITests(TestCase):
         self.assertEqual(submitted['previous_revision'], previous.id)
         self.assertTrue(StageRevision.objects.get(pk=previous.id).needs_equipment_review)
         self.assertEqual(self.api.get('/api/trading-days/2026-02-01/operational/official/').data['id'], submitted['id'])
+
+class LegacyEvidenceCloseTests(TransactionTestCase):
+    # Closing a streaming response sends request_finished and closes database
+    # connections; exercise that behavior outside TestCase's class transaction.
+    setUp = StageAPITests.setUp
+    create = StageAPITests.create
+    patch = StageAPITests.patch
+    submit = StageAPITests.submit
 
     def test_legacy_evidence_remains_accessible_after_stage_correction(self):
         from daily_ops.models import PumpReading, PumpReadingEvidence

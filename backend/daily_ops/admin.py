@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin, GroupAdmin
 from django.contrib.auth.models import Group
+from django.http import Http404
 
 from .models import (
     DailyEntry,
@@ -18,6 +19,14 @@ from .models import (
     Nozzle, PumpTankMapping, VerifiedOpening, ProductPrice, ProductReconciliationSettings,
 )
 
+
+def scoped_station_id(request):
+    from .api.foundation import station_for
+    try:
+        return station_for(request.user, request=request).id
+    except Http404:
+        return None
+
 class ConfigurationReadOnlyAdmin(admin.ModelAdmin):
     """Configuration writes go through audited station-scoped APIs."""
     def has_add_permission(self, request):
@@ -33,7 +42,8 @@ class ConfigurationReadOnlyAdmin(admin.ModelAdmin):
         qs = super().get_queryset(request)
         if request.user.is_superuser:
             return qs
-        if not request.user.station_id:
+        station_id = scoped_station_id(request)
+        if not station_id:
             return qs.none()
         field = {'Nozzle': 'pump__station', 'PumpTankMapping': 'pump__station', 'VerifiedOpening': None,
                  'PumpReading': 'daily_entry__station', 'TankReading': 'daily_entry__station',
@@ -41,8 +51,8 @@ class ConfigurationReadOnlyAdmin(admin.ModelAdmin):
                  'DailyResult': 'daily_entry__station'}.get(self.model.__name__, 'station')
         if field is None:
             from django.db.models import Q
-            return qs.filter(Q(tank__station=request.user.station) | Q(nozzle__pump__station=request.user.station))
-        return qs.filter(**{field: request.user.station})
+            return qs.filter(Q(tank__station_id=station_id) | Q(nozzle__pump__station_id=station_id))
+        return qs.filter(**{field + '_id': station_id})
 
 
     def get_actions(self, request):
@@ -82,16 +92,17 @@ admin.site.register(Group, PlatformOnlyGroupAdmin)
 @admin.register(Station)
 class StationAdmin(admin.ModelAdmin):
     list_display = ("name", "location", "created_at")
+    exclude = ('organization',)
 
     def get_actions(self, request):
         return super().get_actions(request) if request.user.is_superuser else {}
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
-        return qs if request.user.is_superuser else qs.filter(pk=request.user.station_id)
+        return qs if request.user.is_superuser else qs.filter(pk=scoped_station_id(request))
 
     def has_view_permission(self, request, obj=None):
-        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or obj.pk == request.user.station_id)
+        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or obj.pk == scoped_station_id(request))
 
     def has_add_permission(self, request):
         return request.user.is_superuser
@@ -110,10 +121,11 @@ class CustomUserAdmin(UserAdmin):
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
-        return qs if request.user.is_superuser else qs.filter(station_id=request.user.station_id) if request.user.station_id else qs.none()
+        station_id = scoped_station_id(request) if not request.user.is_superuser else None
+        return qs if request.user.is_superuser else qs.filter(station_id=station_id) if station_id else qs.none()
 
     def has_view_permission(self, request, obj=None):
-        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or (request.user.station_id is not None and obj.station_id == request.user.station_id))
+        return super().has_view_permission(request, obj) and (obj is None or request.user.is_superuser or (scoped_station_id(request) is not None and obj.station_id == scoped_station_id(request)))
 
     def has_add_permission(self, request):
         return request.user.is_superuser

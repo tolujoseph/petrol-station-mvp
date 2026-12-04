@@ -1,0 +1,57 @@
+# Deployment and rollback
+
+The checkout contained Django configuration and a Cloud Run target in the
+handover brief. No existing Cloud Run manifest or Docker build was present.
+The backend Dockerfile packages the locked environment, Gunicorn, collected
+static assets and Django. Build using the backend directory as context,
+target `linux/amd64`, and record the image digest. Cloud Run terminates TLS
+and supplies `PORT`. Container-local storage is ephemeral, so production
+must use external PostgreSQL and private Cloud Storage.
+[Cloud Run container contract](https://docs.cloud.google.com/run/docs/container-contract)
+
+## Runtime configuration
+
+| Setting | Deployment value |
+| --- | --- |
+| `DJANGO_PRODUCTION` | True in the image, enables production startup validation. |
+| `DJANGO_DEBUG`, `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS` | Debug off, generated secret from Secret Manager, explicit served hosts. |
+| `DJANGO_DB_ENGINE`, `DJANGO_DB_NAME`, `DJANGO_DB_USER`, `DJANGO_DB_PASSWORD`, `DJANGO_DB_HOST`, `DJANGO_DB_PORT` | PostgreSQL, dedicated database and service user, secret credential and restricted endpoint. |
+| `DJANGO_DB_SSLMODE` | `verify-full` with appropriate CA and hostname for a direct TCP connection. For a Unix-socket connector, verify the connector's encrypted upstream transport. |
+| `DJANGO_CORS_ORIGINS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | Explicit HTTPS frontend origins. Prefer same-site HTTPS hosts for cookie-based separation. |
+| `DJANGO_TRUST_PROXY_SSL_HEADER`, `SECURITY_TRUSTED_PROXIES` | Enable only after verifying the runtime peer and edge header handling. |
+| `DJANGO_HSTS_INCLUDE_SUBDOMAINS`, `DJANGO_HSTS_PRELOAD` | Enable only when the domain owner confirms HTTPS policy and preload eligibility. |
+| `DJANGO_EVIDENCE_BUCKET`, `DJANGO_EVIDENCE_HEALTH_OBJECT` | Dedicated private bucket and pre-created sentinel object key. |
+| `DJANGO_SMTP_HOST`, `DJANGO_SMTP_PORT`, `DJANGO_SMTP_SSL`, `DJANGO_SMTP_USER`, `DJANGO_SMTP_PASSWORD`, `DJANGO_FROM_EMAIL` | Approved TLS SMTP transport, secret credentials and a verified sender. Defaults to STARTTLS if SMTP is configured. |
+| `SECURITY_LOGIN_ATTEMPT_LIMIT`, `SECURITY_LOGIN_WINDOW_SECONDS`, `SECURITY_EXPORT_LIMIT_PER_HOUR`, `SECURITY_MONITOR_WINDOW_MINUTES`, `SECURITY_MONITOR_THRESHOLD`, `SECURITY_AUDIT_RETENTION_DAYS` | Approved operational limits and retention window. |
+
+Set bucket public-access prevention and uniform bucket-level access. Grant
+the web service identity only the necessary object permissions. Preserve
+object versions and configure approved retention. Use infrastructure
+encryption at rest for PostgreSQL, Cloud Storage, logs and backups, with
+separately governed keys if required. Use versioned secret references and
+verify service account access. [Cloud Run secrets](https://docs.cloud.google.com/run/docs/configuring/jobs/secrets)
+
+## Rollout
+
+1. Back up PostgreSQL and the matching evidence versions. Confirm the
+   previous image and migration compatibility before proceeding.
+2. Run `python manage.py check --deploy --fail-level ERROR` with the
+   intended secure settings and review warnings for the intended domain policy. Use a single migration job with its own identity
+   to run `migrate --plan` and `migrate --noinput`.
+3. Start an isolated candidate revision. Verify `/health/live/` and
+   `/health/ready/`, with the latter testing database and evidence storage.
+   Exercise browser login, CSRF, private evidence upload/download/recovery,
+   role isolation, report formats, audit events and monitoring.
+4. Configure scheduled jobs for bounded station/date alert refreshes and
+   station outbox delivery. Configure job failure and overdue backlog
+   alerts independently of HTTP probes. Review mail provider deduplication
+   and retry behavior before enabling recipients.
+5. Move traffic only after the checks and recovery exercise pass. For
+   rollback, point traffic back to the previous digest if its schema is
+   compatible. Keep new committed facts. If schemas diverge, use a forward
+   fix or an independently restored database to reconcile post-backup facts
+   before making any change to the source database.
+
+The production configuration, services, credentials and network behavior need
+verification in the release environment. Local verification status is in
+[RELEASE_READINESS.md](RELEASE_READINESS.md).

@@ -11,6 +11,7 @@ from django.db.models import Q
 
 
 class Station(models.Model):
+    organization = models.ForeignKey('daily_ops.Organization', on_delete=models.PROTECT, null=True, blank=True, related_name='stations')
     name = models.CharField(max_length=150)
     location = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -23,6 +24,7 @@ class User(AbstractUser):
     class Role(models.TextChoices):
         MANAGER = "manager", "Manager"
         OWNER = "owner", "Owner"
+        SUPERVISOR = "supervisor", "Supervisor"
 
     station = models.ForeignKey(
         Station,
@@ -36,6 +38,32 @@ class User(AbstractUser):
         choices=Role.choices,
         default=Role.MANAGER,
     )
+    access_version = models.PositiveBigIntegerField(default=0)
+
+    def save(self, *args, **kwargs):
+        access_fields = {'role', 'station_id', 'password', 'is_active', 'is_staff', 'is_superuser'}
+        update_fields = kwargs.get('update_fields')
+        written_fields = access_fields if update_fields is None else access_fields.intersection(
+            'station_id' if field == 'station' else field for field in update_fields
+        )
+        if self._state.adding or not written_fields:
+            return super().save(*args, **kwargs)
+        using = kwargs.get('using') or self._state.db or 'default'
+        with transaction.atomic(using=using):
+            # Serialize account updates without blocking foreign-key validation
+            # for concurrent audit records referencing this account.
+            previous = type(self).objects.using(using).select_for_update(no_key=True).get(pk=self.pk)
+            changed = any(getattr(self, field) != getattr(previous, field) for field in written_fields)
+            self.access_version = previous.access_version + int(changed)
+            if update_fields is not None:
+                kwargs['update_fields'] = set(update_fields) | {'access_version'}
+            return super().save(*args, **kwargs)
+
+    def _get_session_auth_hash(self, secret=None):
+        from django.utils.crypto import salted_hmac
+        value = '|'.join(str(item) for item in (self.password, self.pk, self.role, self.station_id,
+                         self.is_active, self.is_staff, self.is_superuser, self.access_version))
+        return salted_hmac('daily_ops.User.session_access', value, secret=secret, algorithm='sha256').hexdigest()
 
     def __str__(self):
         return self.username
@@ -461,3 +489,11 @@ from .stage_models import TradingDay, StageRevision, StageReading, StageEvidence
 from .physical_models import PhysicalCalculation, TankCapacityAttestation, TankThresholdAttestation
 
 from .financial_models import FinancialFieldVersion, FinancialCalculation, FinancialCorrectionReview, FinancialAmbiguityResolution
+
+from .banking_models import BankDeposit, BankAllocation, BankingCalendar, BankVerification, BankReconciliationResult, BankDepositEvidence, BankEvidenceRecovery
+from .recalculation_models import RecalculationObligation
+from .closure_models import AccountingMonthEvent
+from .alert_models import OperationalAlert, AlertReview, NotificationRecipient, NotificationOutbox, NotificationRecipientChange
+
+from .tenancy_models import Organization, OrganizationMembership, StationAssignment, AccessAdministrationEvent
+from .security_models import SecurityEvent

@@ -1,6 +1,7 @@
 """Station-locked primitives for independent stage submissions."""
 from datetime import timedelta
 from django.db.models import F, OuterRef, Subquery
+from django.db import transaction
 from ..models import StageRevision, StageReading, VerifiedOpening, PumpTankMapping, DailyEntry
 
 
@@ -52,9 +53,12 @@ def opening_for(reading):
     reading.save(update_fields=['opening', 'opening_source', 'legacy_tank_reading', 'verified_opening', 'opening_gap', 'mapping'])
 
 
+@transaction.atomic
 def invalidate_after_revision(revision):
     """Invalidate legacy results and mark stage dependencies for later review."""
     day = revision.day.trading_date
+    from .month_closure import require_open
+    require_open(revision.day.station, day, onward=True)
     reason = f'Invalidated by {revision.stage} revision {revision.pk} for {day}; recalculation is not yet available.'
     DailyEntry.objects.filter(station=revision.day.station, status='submitted', entry_date__gte=day, calculation_status='available').update(calculation_status='unavailable', calculation_reason=reason)
     from .financial import invalidate as invalidate_financial

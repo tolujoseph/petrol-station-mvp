@@ -4,6 +4,14 @@ For the authoritative Milestone 1 API contract, transition status and limitation
 
 # Petrol Station Backend API
 
+Start browser integration with [FRONTEND_INTEGRATION.md](FRONTEND_INTEGRATION.md).
+The [OpenAPI schema](openapi.yaml) covers browser bootstrap and trading-day status.
+
+Business-date inputs use `YYYY-MM-DD`, from `0002-01-01` through
+`9998-12-31` inclusive. Accounting month inputs use `YYYY-MM` within the
+same years. Invalid and out-of-range values return structured HTTP 400
+errors. A derived banking deadline may extend into January 9999.
+
 ## 1. Overview
 
 This API supports daily petrol station operations, including:
@@ -618,3 +626,222 @@ Price provenance includes the selected legacy row, original value and rejection
 reason for invalid negative legacy values; such values never enter calculations.
 Migration 0037 invalidates older current financial snapshots while preserving
 their payloads and all input records. Recalculate to apply these safeguards.
+
+### Banking capture and reconciliation
+
+`GET/POST /api/station/bank-deposits/` lists current station deposit versions or
+records one. POST accepts `idempotency_key` (UUID), `deposit_date`, positive
+`amount`, optional `bank_account`, `reference`, `notes`, and `allocations`
+(each with `trading_date`, positive `amount` and optional `product_type` PMS or
+AGO). Allocation totals cannot exceed the deposit. A nonblank bank account and
+reference combination identifies at most one current station deposit. Identical
+replays by the original actor return the same record; changed replays return
+400. To correct a deposit, submit the complete replacement with a new key,
+`supersedes` identifying its current version and a nonblank `reason`. Prior
+versions remain accessible through `GET /api/station/bank-deposits/{id}/` or
+`?history=true`.
+
+`GET /api/trading-days/{date}/bank-reconciliation/` reports the expected deposit
+from the current financial result, actual allocations, nonnegative outstanding
+and excess, signed discrepancy, provisional Monday–Friday deadline and status.
+Missing expected cash remains null. Owners configure effective-dated calendars via
+`GET/POST /api/station/banking-calendar/` using `effective_from`, integer
+`working_weekdays` (Monday=0), optional `excluded_dates` and `reason`. A same-date correction requires `expected_revision`; identical retries by the same actor are idempotent.
+`POST /api/trading-days/{date}/bank-reconciliation/verify/` requires an owner
+and JSON `reason` and `observation_version` from the GET response reviewed by
+the owner. Changed inputs return 409 until the owner reviews the new version.
+An unchanged retry with the original reason returns the recorded verification.
+A later change in the calculation, allocations or calendar removes current verification
+without deleting its audit record. Incomplete reconciliations cannot be verified.
+
+`GET /api/station/exports/submitted-facts/?start=YYYY-MM-DD&end=YYYY-MM-DD`
+is an owner-only export of latest submitted stage facts, including stages that
+need review, without requiring a successful calculation. Optional `stage` is
+`operational` or `financial`; JSON is paginated at 50 records using `page`.
+`export_format=csv` streams CSV with each stage detail encoded as JSON. Ranges
+are limited to 367 days. Evidence is referenced by ID and remains subject to
+its own download permissions. Legacy combined entries are not included in this
+stage export; the existing legacy APIs remain separate.
+
+Banking `POST /api/trading-days/{date}/bank-reconciliation/` records an
+immutable input-versioned reconciliation snapshot (201; identical input retry
+returns 200). `GET` reports the live calculated status and matching
+`result_version`, or null when inputs have changed. `?history=true` lists saved
+snapshots with a `current` marker; snapshot status is as of its calculation
+time. Reconciliation remains independent of deposit recording.
+
+`GET /health/live/` reports application liveness. `GET /health/ready/` checks
+database connectivity and the configured evidence storage sentinel. A failing
+probe returns 503 with component status and generic details. Worker health is
+checked independently.
+
+`GET /api/station/oversight/daily/?start=YYYY-MM-DD&end=YYYY-MM-DD`
+is an owner-only, 31-day-per-page view of stage status and current physical,
+financial and banking results. Missing dates remain visible. Optional `product`
+filters product result rows and omits station totals and shared banking amounts.
+The response does not aggregate values across days.
+
+`POST /api/station/recalculate/` allows an owner to retry a bounded range of up
+to 31 days with `start` and `end`. Dates are processed chronologically, physical
+before financial; a failed physical calculation prevents its dependent financial
+calculation for that date. Each day reports its own result, so a failure does
+not undo saved submissions or prevent retry. For invalidated inherited openings the physical calculation derives a new
+opening from the latest eligible submitted predecessor and records its source in
+the result, without changing submitted readings. Missing dates and unreviewed
+predecessors remain unavailable. Broader dependency coverage remains under
+development.
+
+`GET /api/station/recalculate/` lists up to 500 persisted observations from
+automatic invalidations and individual or range calculation attempts, including
+the latest status, actor, attempt count, resulting calculation ID and
+`period_closed` flag. Migration
+0053 backfills identifiable missing-result obligations. A blocked range date returns `blocked_closed_period` for both calculations.
+Open dates are processed independently. Closed-period attempts preserve the
+existing obligation and its attempt count. An access revocation stops further
+processing with 404, and dates committed before it remain saved.
+
+Bank evidence: POST multipart `file` and UUID `idempotency_key` to
+`/api/station/bank-deposits/{id}/evidence/`; accepted files are PDF, PNG or
+JPEG up to 10 MiB. Owners and the deposit's recording actor can upload. A
+same-key replay verifies stored bytes. `GET /api/station/bank-evidence/{id}/`
+returns a private attachment after integrity verification; missing or corrupt
+bytes return 409 and storage failures return 503. Owners and the original
+uploader can POST the original matching `file` to the same path plus `recover/`.
+A verified recovery copy is added without modifying the original record or
+object. `GET .../recover/` lists restoration events. Recovery retries with an
+already valid copy add no event. Deposit correction detail explicitly lists
+inherited evidence with its original deposit ID. Reconciliation verification
+checks the evidence attached to allocated deposit versions and their ancestors.
+
+`GET /api/station/banking-obligations/?start=YYYY-MM-DD&end=YYYY-MM-DD`
+returns a 31-date page of reconciliation states, including dates with missing
+expected cash. Optional `page` and `status` filters apply; the status filter is
+applied within each date page. Current financial results are used only if their
+financial, operational and physical sources still match official revisions.
+
+To void a mistaken deposit, POST a correction with its current `supersedes` ID,
+a new idempotency key, `voided: true`, the previous amount, an empty
+`allocations` list and a reason. The voided current version contributes no
+allocations; previous versions and their evidence remain accessible.
+
+`GET /api/station/accounting-months/YYYY-MM/` is owner-only and reports current
+closure state, audited events and an inspection of missing/review-required
+submissions, incomplete calculations and identified physical, financial, cash,
+banking and correction-review discrepancies. `POST` accepts `action` (`close`
+or `reopen`), a nonblank `reason`, UUID `idempotency_key`, and optional
+`allow_incomplete`. Closing an incomplete period requires explicit
+`allow_incomplete: true`; the inspection is retained with the closure event.
+Identical retries return the existing event. Closing is a provisional workflow;
+it does not imply statutory accounting completeness.
+
+A closed month prevents new or corrected official submissions and relevant
+banking and dated configuration changes. A historical mutation that invalidates
+later closed periods also requires those periods to be reopened first. Replays
+of existing submissions, deposits and drafts remain available. Identical-byte
+evidence recovery and review actions remain possible. Station locks serialize
+closure with the guarded writes. Direct physical and financial calculation
+requests and banking snapshot/verification writes return HTTP 409 while
+closed. Historical reads, closure inspection and live banking reads remain
+available. A recalculation that would invalidate results or obligations in a
+later closed period is also blocked until that period is reopened. Calendar
+based overdue labels can still advance with time. The policy is provisional
+pending owner confirmation.
+
+`GET /api/station/alerts/` lists station-owner and supervisor alerts with date and active filters
+and 50-item pagination. `POST` the same route with `start` and `end` (maximum
+31 days) refreshes detection. Alert details distinguish an active detected
+condition from its review state. Owners and supervisors POST `action` (`acknowledge` or
+`resolve`), `reason` and UUID `idempotency_key` to
+`/api/station/alerts/{id}/review/`. An active detected condition cannot be
+resolved; acknowledgement does not change its underlying data. Repeated
+identical review requests return the original event.
+
+`GET/POST /api/station/notification-recipients/` lists or sets an owner-managed
+recipient (`email`, `active`, `reason`) for that station. Configuration changes
+have audit records. `GET /api/station/notification-outbox/` exposes delivery
+status and generic failure details. Operators run `manage.py
+refresh_station_alerts --station ID --start YYYY-MM-DD --end YYYY-MM-DD` and
+`manage.py deliver_alert_notifications --station ID` on a schedule. Email
+notification obligations are deduplicated per alert occurrence and recipient;
+provider delivery remains at least once across process crashes. Owners must
+confirm recipient and escalation policy before production use.
+
+`GET /api/station/reports/periods/?start=YYYY-MM-DD&end=YYYY-MM-DD&group=monthly`
+is owner-only. Group is `daily`, `weekly` (ISO week), `monthly`, `yearly` or
+`custom`; `product=PMS|AGO` is optional. Daily/weekly ranges are bounded to 367
+days, other groupings to 1,831 days. Results are paginated 50 periods per page.
+Every metric includes `total`, `known_subtotal`, `known_days`, `expected_days`
+and `complete`; an incomplete total is null. Product net metrics are named
+`*_net_before_shared`, and shared banking values are omitted. Stock is exposed
+as dated inventory snapshots, not summed in period totals.
+
+Owner `GET /api/station/exports/period-report/` takes `export_format=xlsx|pdf`
+and `report_type=period|inventory|alerts`. Period exports use the period query
+parameters and permit at most 50 periods; inventory is a current source-dated
+snapshot and does not accept date filters; alerts use the alert-list filters and
+permit at most 50 results. Reports are operational, not statutory accounts.
+`GET /api/station/exports/business-audit/?start=YYYY-MM-DD&end=YYYY-MM-DD`
+returns paginated historical submitted facts and business audit records. Optional
+`kind` is `stage`, `deposit`, `ambiguity`, `financial_review`, `month` or
+`alert_review`; `export_format=csv` streams up to 10,000 records. A deposit made
+outside the date range is included when it allocates to a date inside the range.
+All exports are station-owner scoped.
+
+New stage evidence uploads accept files up to 10 MiB. Recovery can use the
+original larger object for evidence recorded before this limit.
+
+## Session, station selection and security
+
+API paths include the full `/api/` prefix in this section. Browser clients send
+cookies on all requests and `X-CSRFToken` for unsafe methods. Use a trailing
+slash. Read the server-generated `X-Request-ID` for correlation. An audit
+preflight or read completion failure returns 503. A successful committed
+mutation may return `X-Security-Audit: incomplete` if completion logging fails.
+
+| Method and path | Access and contract |
+| --- | --- |
+| GET `/api/auth/csrf/` | Public. Sets the CSRF cookie and returns `{"csrfToken":"…"}` (200). |
+| POST `/api/auth/login/` | Public, CSRF-protected. JSON `username` and `password`. Returns the rotated token (200), validation errors (400), invalid credentials (401), CSRF rejection (403), or rate limit (429). |
+| POST `/api/auth/logout/` | Authenticated with CSRF. No body required. Returns `{"detail":"Signed out."}` (200). |
+| GET `/api/auth/me/` | Authenticated. Returns ID, username, role and selected station/organisation or null, and explicit `platform_capabilities`. Session invalidation returns 403. |
+| GET `/api/auth/stations/` | Authenticated. Returns `{"stations":[{"id":1,"name":"Demo Central","organization_id":1}]}` (array may contain multiple grants). |
+| GET `/api/auth/organizations/` or `/api/security/organizations/` | Lists active matching organisations for the actor. Platform admins see all. Rows have `id,name,active,created_at`. |
+| POST `/api/security/organizations/` | Platform admin. JSON `name,reason,idempotency_key`. Returns `id,name,replayed` (201); a replay returns `id,replayed` (200). |
+| POST `/api/security/organizations/{organization_id}/stations/{station_id}/attach/` | Platform admin. JSON `reason,idempotency_key,grants:[{user_id,role}]`. All active non-platform legacy station users require an explicit grant. Returns `id,station,replayed`. |
+| GET `/api/security/stations/{station_id}/access/` | Selected station owner or platform admin. Lists `id,user_id,username,role,active,account_active`. |
+| POST `/api/security/stations/{station_id}/access/` | Same scope. JSON `user_id,action,reason,idempotency_key` with `grant\|revoke`. Owner operations require an active matching membership and exclude owner/platform subjects. Returns `id,user_id,active,replayed` (201), replay `id,replayed` (200). |
+| POST `/api/security/organizations/{organization_id}/members/{user_id}/deactivate/` | Platform admin or owner with access to every affected active station assignment. Owners can deactivate non-owner and non-platform subjects. JSON `reason,idempotency_key`. Returns `id,user_id,revoked_stations,replayed` (201). |
+| POST `/api/security/organizations/{organization_id}/state/` | Platform admin. JSON `active,reason,idempotency_key`. Returns `id,active,replayed`. Suspension revokes existing sessions. |
+| GET `/api/station/security-events/` | Selected station owner. Security events for that station and its current organisation. |
+| GET `/api/security/events/` | Platform admin. Security events across the platform. Both event endpoints take `start,end,action,outcome,page` and return `count,page,page_size,results` (50 items). |
+| GET `/api/security/monitor/` | Platform admin. Returns `since,threshold,failed_logins,denied_or_missing_requests,frequent_exports,access_changes,unfinished_audit_requests,interpretation`. |
+
+Access mutations require UUID keys and nonblank reasons. Reuse an unchanged
+key and request from the same actor when retrying an uncertain write. Invalid
+input or a reused key with a changed request returns 400. Unauthorised scope
+or unavailable resources return 404. Session changes can require sign-in
+before retrying. Explicit selection never grants access by itself. Managed
+station access requires active, role-matching organisation and station grants.
+
+The identity response always has boolean `platform_capabilities` keys
+`access_administration`, `security_audit` and `security_monitoring`. They
+describe active staff-superuser authority independently of the operational role.
+For platform use omit `X-Station-ID` on `GET /api/auth/me/` to obtain the
+default identity context. Omit it on `GET /api/auth/organizations/` when
+listing globally, and on all platform requests to `/api/security/` routes
+listed above, including platform station grant management and membership
+deactivation. Those platform endpoints reject the header with 404. Station
+owners retain the normal selected-station context for their authorised
+station access operations and station security events.
+
+The demo owner receives this shape from `GET /api/auth/me/`.
+
+```json
+{"id":1,"username":"demo_owner","role":"owner","station":"Demo Central","station_id":1,"organization_id":1,"platform_capabilities":{"access_administration":false,"security_audit":false,"security_monitoring":false}}
+```
+
+Selected fields from a demo `GET /api/trading-days/2026-01-02/bank-reconciliation/` response:
+
+```json
+{"trading_date":"2026-01-02","financial_calculation":null,"expected_deposit":null,"allocated_deposits":"50","allocation_ids":[1],"evidence_ids":[],"calendar_id":null,"due_date":"2026-01-05","outstanding":null,"excess":null,"discrepancy":null,"calendar":"provisional_monday_friday","status":"unavailable","reason":"Current expected deposit is unavailable.","verification":null,"result_version":null}
+```

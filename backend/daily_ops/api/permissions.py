@@ -1,5 +1,6 @@
 
 from rest_framework.permissions import BasePermission
+from django.http import Http404
 
 from ..models import User
 
@@ -9,12 +10,13 @@ class IsManager(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-
-        return (
-            user.is_authenticated
-            and user.role == User.Role.MANAGER
-            and user.station_id is not None
-        )
+        if not user.is_authenticated or user.role != User.Role.MANAGER: return False
+        try:
+            from .foundation import station_for
+            station_for(user, request=request)
+            return True
+        except Http404:
+            return False
 
 
 class IsOwner(BasePermission):
@@ -22,9 +24,10 @@ class IsOwner(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-
-        return (
-            user.is_authenticated
-            and user.role == User.Role.OWNER
-            and user.station_id is not None
-        )
+        if not user.is_authenticated or user.role != User.Role.OWNER: return False
+        try:
+            from .foundation import station_for
+            station_for(user, request=request, write=True)
+            return True
+        except Http404:
+            return False

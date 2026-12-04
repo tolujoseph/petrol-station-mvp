@@ -165,7 +165,7 @@ class HistoricalAmbiguityMigrationTests(TransactionTestCase):
         ex=MigrationExecutor(connection); ex.migrate(ex.loader.graph.leaf_nodes()); super().tearDown()
 
     def test_submitted_duplicate_cash_is_partial_until_owner_resolution(self):
-        old=[('daily_ops','0041_stagefinancialfact_lineage_ambiguous')]; new=[('daily_ops','0043_financialambiguityresolution_impact_recovery_at_and_more')]
+        old=[('daily_ops','0041_stagefinancialfact_lineage_ambiguous')]; new=[('daily_ops','0062_accessadministrationevent')]
         ex=MigrationExecutor(connection); ex.migrate(old); apps=ex.loader.project_state(old).apps
         station=apps.get_model('daily_ops','Station').objects.create(name='Historical station')
         owner=apps.get_model('daily_ops','User').objects.create(username='historical-owner',station_id=station.id,role='owner')
@@ -201,7 +201,7 @@ class HistoricalAmbiguityMigrationTests(TransactionTestCase):
         self.assertEqual(new_fact.financial_effect,'excluded'); self.assertEqual(new_fact.source_fact_id,duplicate.id)
 
     def test_legacy_replacement_marked_but_later_new_fact_is_not(self):
-        old=[('daily_ops','0041_stagefinancialfact_lineage_ambiguous')]; new=[('daily_ops','0043_financialambiguityresolution_impact_recovery_at_and_more')]
+        old=[('daily_ops','0041_stagefinancialfact_lineage_ambiguous')]; new=[('daily_ops','0062_accessadministrationevent')]
         ex=MigrationExecutor(connection); ex.migrate(old); apps=ex.loader.project_state(old).apps
         station=apps.get_model('daily_ops','Station').objects.create(name='Legacy station')
         user=apps.get_model('daily_ops','User').objects.create(username='legacy-migration-owner',station_id=station.id,role='owner')

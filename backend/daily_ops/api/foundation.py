@@ -5,23 +5,42 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.utils import timezone
-from django.utils.dateparse import parse_date
 from rest_framework import serializers, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .business_dates import BusinessDateField, query_date
+
 from ..models import (DailyEntry, Nozzle, ProductPrice, ProductReconciliationSettings,
                       Pump, PumpTankMapping, Station, Tank, User, VerifiedOpening)
 
 
-def station_for(user, write=False):
-    if not user.station_id or user.role not in (User.Role.OWNER, User.Role.MANAGER):
+def station_for(user, write=False, request=None, review=False):
+    from ..services.access import can_access_station
+    station = user.station
+    if request is not None and request.headers.get('X-Station-ID') is not None:
+        try:
+            station_id = int(request.headers['X-Station-ID'])
+        except (TypeError, ValueError):
+            raise Http404
+        station = Station.objects.select_related('organization').filter(pk=station_id).first()
+    elif request is None:
+        station = getattr(user, '_request_station', None) or station
+    if not can_access_station(user, station):
+        raise Http404
+    if user.role == User.Role.SUPERVISOR and not review:
         raise Http404
     if write and user.role != User.Role.OWNER:
         raise Http404
-    return user.station
+    return station
+
+
+
+def lock_authorized_station(request, station, *, write=False, review=False):
+    from ..services.access import lock_station_for_actor
+    return lock_station_for_actor(station, request.user, owner_only=write, allow_supervisor=review)
 
 
 def protect_results(station, day, include_physical=True):
@@ -41,16 +60,6 @@ def check_model(obj):
         obj.full_clean()
     except DjangoValidationError as exc:
         raise ValidationError(exc.message_dict)
-
-
-def query_date(value):
-    try:
-        result = parse_date(value)
-    except (TypeError, ValueError):
-        result = None
-    if result is None:
-        raise ValidationError({'date': 'Use a valid YYYY-MM-DD date.'})
-    return result
 
 
 class TankInput(serializers.ModelSerializer):
@@ -83,7 +92,7 @@ class EquipmentView(APIView):
     types = {'tanks': (Tank, TankInput), 'pumps': (Pump, PumpInput), 'nozzles': (Nozzle, NozzleInput)}
 
     def get(self, request, kind, pk=None):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if kind not in self.types:
             raise Http404
         model, serializer = self.types[kind]
@@ -102,12 +111,12 @@ class EquipmentView(APIView):
         return self.write(request, kind, pk)
 
     def write(self, request, kind, pk=None):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         if kind not in self.types:
             raise Http404
         model, serializer_class = self.types[kind]
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             qs = model.objects.filter(**({'pump__station': station} if kind == 'nozzles' else {'station': station}))
             obj = qs.filter(pk=pk).first() if pk else None
             if pk and obj is None:
@@ -135,6 +144,8 @@ class EquipmentView(APIView):
                     raise ValidationError({'identifier': 'Supply a non-empty identifier.'})
             from ..models import StageRevision
             equipment_day = timezone.localdate(timezone=ZoneInfo('Africa/Lagos'))
+            from ..services.month_closure import require_open
+            require_open(station, equipment_day, onward=True)
             if StageRevision.objects.filter(day__station=station, day__trading_date__gte=equipment_day, status='submitted').exists():
                 raise ValidationError({'detail': 'Equipment changes affecting submitted stages require historical review.'})
             if obj is None and duplicate.exists():
@@ -191,7 +202,7 @@ class MappingHistoryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pump_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if not Pump.objects.filter(pk=pump_id, station=station).exists():
             raise Http404
         rows = PumpTankMapping.objects.filter(pump_id=pump_id).order_by('-effective_from', '-recorded_at', '-id')
@@ -201,6 +212,7 @@ class MappingHistoryView(APIView):
 
 
 class OpeningInput(serializers.ModelSerializer):
+    trading_date = BusinessDateField()
     class Meta:
         model = VerifiedOpening
         fields = ('id', 'tank', 'nozzle', 'trading_date', 'reading', 'reason', 'verified_by', 'verified_at')
@@ -211,7 +223,7 @@ class OpeningView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         from django.db.models import Q
         qs = VerifiedOpening.objects.filter(Q(tank__station=station) | Q(nozzle__pump__station=station)).order_by('-trading_date', '-verified_at', '-id')
         for key in ('tank', 'nozzle'):
@@ -226,7 +238,7 @@ class OpeningView(APIView):
         return Response(OpeningInput(qs, many=True).data)
 
     def post(self, request):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         serializer = OpeningInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -234,7 +246,9 @@ class OpeningView(APIView):
         if bool(tank) == bool(nozzle) or (tank and tank.station_id != station.id) or (nozzle and nozzle.pump.station_id != station.id):
             raise ValidationError({'detail': 'Choose exactly one equipment item in your station.'})
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
+            from ..services.month_closure import require_open
+            require_open(station, data['trading_date'], onward=True)
             protect_results(station, data['trading_date'])
             previous = VerifiedOpening.objects.filter(tank=tank, nozzle=nozzle, trading_date=data['trading_date']).exists()
             if previous and not data.get('reason', '').strip():
@@ -253,6 +267,7 @@ class OpeningView(APIView):
 
 
 class PriceInput(serializers.ModelSerializer):
+    effective_from = BusinessDateField()
     expected_revision = serializers.IntegerField(write_only=True, required=False, min_value=1)
     class Meta:
         model = ProductPrice
@@ -261,6 +276,7 @@ class PriceInput(serializers.ModelSerializer):
 
 
 class SettingsInput(serializers.ModelSerializer):
+    effective_from = BusinessDateField()
     delivery_tolerance = serializers.SerializerMethodField()
     class Meta:
         model = ProductReconciliationSettings
@@ -280,7 +296,7 @@ class VersionedSettingsView(APIView):
     serializer_class = None
 
     def get(self, request):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         qs = self.model.objects.filter(station=station)
         if request.query_params.get('product_type'):
             qs = qs.filter(product_type=request.query_params['product_type'])
@@ -289,7 +305,7 @@ class VersionedSettingsView(APIView):
         return Response(self.serializer_class(qs.order_by('-effective_from', '-id'), many=True).data)
 
     def post(self, request):
-        station = station_for(request.user, write=self.model is ProductReconciliationSettings)
+        station = station_for(request.user, request=request, write=self.model is ProductReconciliationSettings)
         unknown = set(request.data) - set(self.serializer_class().fields)
         if unknown:
             raise ValidationError({'detail': 'Unexpected fields: ' + ', '.join(sorted(unknown))})
@@ -301,11 +317,13 @@ class VersionedSettingsView(APIView):
             if data['kind'] != ProductPrice.Kind.SELLING or data['effective_from'] != timezone.localdate(timezone=ZoneInfo('Africa/Lagos')):
                 raise ValidationError({'detail': 'Managers may only set today’s selling price.'})
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             if self.model is ProductPrice:
                 previous = ProductPrice.objects.filter(station=station, product_type=data['product_type'], kind=data['kind'], effective_from=data['effective_from'], is_current=True).first()
                 if previous and previous.amount == data['amount']:
                     return Response(self.serializer_class(previous).data, status=200)
+            from ..services.month_closure import require_open
+            require_open(station, data['effective_from'], onward=True)
             legacy_price_correction = (self.model is ProductPrice and request.user.role == User.Role.OWNER
                                        and bool(data.get('reason', '').strip()))
             if not legacy_price_correction:
@@ -343,7 +361,7 @@ class PriceView(VersionedSettingsView):
     def get(self, request):
         if request.query_params.get('resolved') != 'true':
             return super().get(request)
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         product = request.query_params.get('product_type')
         if product not in Pump.ProductType.values or not request.query_params.get('date'):
             raise ValidationError({'detail': 'Provide product_type and date for resolved prices.'})

@@ -14,11 +14,14 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, EvidenceRecovery, FinancialLineageRecovery, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, Station, StageDelivery, StageEvidence,
+from ..models import (DailyEntry, DraftHandover, EquipmentSnapshot, EvidenceRecovery, FinancialLineageRecovery, HistoricalEquipmentResolution, Nozzle, PumpTankMapping, StageDelivery, StageEvidence,
                       StageFinancialFact, StageMovement, StageReading, StageRevision, Tank, TradingDay, User)
 from ..services.stage_deadlines import is_late, submission_deadline
+from ..services.access import can_access_station
+from ..services.month_closure import ClosedAccountingMonth
 from ..services.stages import official_revisions, opening_for, invalidate_after_revision, capture_equipment_snapshot
-from .foundation import query_date, station_for
+from .business_dates import BusinessDateField
+from .foundation import lock_authorized_station, query_date, station_for
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,7 @@ class ReadingInput(serializers.Serializer):
 class DeliveryInput(serializers.Serializer):
     id = serializers.IntegerField(required=False, min_value=1)
     tank = serializers.IntegerField(min_value=1)
-    delivery_date = serializers.DateField()
+    delivery_date = BusinessDateField()
     purchased = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
     received = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
     supplier = serializers.CharField(required=False, allow_blank=True, max_length=255)
@@ -64,7 +67,7 @@ class FinancialInput(serializers.Serializer):
     classification = serializers.ChoiceField(required=False, choices=['gross_cash_sales', 'actual_remaining_cash', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'internal_transfer', 'deposit', 'repayment', 'imprest', 'owner_drawing', 'other'])
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
     product_type = serializers.ChoiceField(choices=['PMS', 'AGO', ''], required=False, allow_blank=True)
-    fact_date = serializers.DateField(required=False, allow_null=True)
+    fact_date = BusinessDateField(required=False, allow_null=True)
     description = serializers.CharField(required=False, allow_blank=True)
     reference = serializers.CharField(required=False, allow_blank=True, max_length=255)
     recipient = serializers.CharField(required=False, allow_blank=True, max_length=255)
@@ -101,7 +104,7 @@ def current(day, stage):
 
 
 def authorized_revision(request, pk):
-    station = station_for(request.user)
+    station = station_for(request.user, request=request)
     row = StageRevision.objects.select_related('day').filter(pk=pk, day__station=station).first()
     if not row:
         raise Http404
@@ -170,7 +173,7 @@ class TradingDayView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         day_value = query_date(trading_date)
         day = TradingDay.objects.filter(station=station, trading_date=day_value).first()
         if day is None:
@@ -192,7 +195,7 @@ class DraftCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, trading_date, stage):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if stage not in ('operational', 'financial'):
             raise Http404
         day_value = query_date(trading_date)
@@ -202,16 +205,20 @@ class DraftCreateView(APIView):
         if not isinstance(reason, str):
             raise ValidationError({'reason': 'Must be text.'})
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
-            day, _ = TradingDay.objects.get_or_create(station=station, trading_date=day_value)
-            latest = current(day, stage)
-            existing = day.revisions.filter(stage=stage, status='draft').first()
+            lock_authorized_station(request, station)
+            day = TradingDay.objects.filter(station=station, trading_date=day_value).first()
+            latest = current(day, stage) if day else None
+            existing = day.revisions.filter(stage=stage, status='draft').first() if day else None
             if existing:
                 if (existing.draft_owner_id or existing.created_by_id) != request.user.id:
                     raise ValidationError({'detail': 'Another user owns the existing draft.'})
                 if existing.correction_reason != reason or existing.previous_revision_id != expected or (existing.legacy_entry_id != expected_legacy and existing.previous_revision_id is None):
                     raise ValidationError({'detail': 'Existing draft was created with different correction parameters.'})
                 return Response(detail(existing))
+            from ..services.month_closure import require_open
+            require_open(station, day_value, onward=True)
+            if day is None:
+                day = TradingDay.objects.create(station=station, trading_date=day_value)
             if latest and (not reason.strip() or expected != latest.id):
                 raise ValidationError({'detail': 'A correction requires a reason and expected_official_revision matching the current submission.'})
             if not latest and expected is not None:
@@ -253,9 +260,9 @@ class RevisionView(APIView):
         serializer = DraftInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             rev = authorized_revision(request, revision_id)
             if rev.status != 'draft' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
                 raise ValidationError({'detail': 'Only the draft creator may edit an unfinished draft.'})
@@ -370,9 +377,9 @@ class SubmissionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, revision_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             rev = authorized_revision(request, revision_id)
             if rev.status == 'submitted':
                 if rev.submitted_by_id != request.user.id:
@@ -380,6 +387,8 @@ class SubmissionView(APIView):
                 return Response(detail(rev))
             if (rev.draft_owner_id or rev.created_by_id) != request.user.id:
                 raise Http404
+            from ..services.month_closure import require_open
+            require_open(station, rev.day.trading_date, onward=True)
             if request.data.get('expected_version') != rev.version:
                 raise ValidationError({'expected_version': 'Draft has changed; reload it.'})
             latest = current(rev.day, rev.stage)
@@ -446,8 +455,17 @@ class SubmissionView(APIView):
             process_submitted_stage(rev)
         except Exception:
             logger.exception('Downstream stage processing failed for %s', rev.pk)
-            StageRevision.objects.filter(pk=rev.pk, calculation_reason='Two-stage reconciliation is not yet implemented.').update(
-                calculation_status='unavailable', calculation_reason='Downstream processing failed; facts were saved and require review.')
+            try:
+                with transaction.atomic():
+                    lock_authorized_station(request, station)
+                    from ..services.month_closure import require_open
+                    require_open(station, rev.day.trading_date)
+                    StageRevision.objects.filter(
+                        pk=rev.pk, calculation_reason='Two-stage reconciliation is not yet implemented.'
+                    ).update(calculation_status='unavailable',
+                             calculation_reason='Downstream processing failed; facts were saved and require review.')
+            except (Http404, ClosedAccountingMonth):
+                pass
             rev.refresh_from_db()
         return Response(detail(rev))
 
@@ -461,9 +479,9 @@ class FinancialLineageRecoveryView(APIView):
             expected_version = serializers.IntegerField(min_value=1)
             source_fact = serializers.IntegerField(min_value=1)
         payload = Input(data=request.data); payload.is_valid(raise_exception=True)
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             rev = authorized_revision(request, revision_id)
             if rev.stage != 'financial' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
                 raise Http404
@@ -494,7 +512,7 @@ class RevisionHistoryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date, stage):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if stage not in ('operational', 'financial'):
             raise Http404
         rows = StageRevision.objects.filter(day__station=station, day__trading_date=query_date(trading_date), stage=stage).select_related('day').order_by('-created_at', '-id')
@@ -563,7 +581,7 @@ class EvidenceView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request, revision_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         try:
             key = uuid.UUID(request.data.get('idempotency_key', ''))
             reading_id = int(request.data['reading']) if request.data.get('reading') else None
@@ -577,6 +595,8 @@ class EvidenceView(APIView):
         image_field = serializers.ImageField()
         if not image:
             raise ValidationError({'image': 'A photograph is required.'})
+        if image.size > 10 * 1024 * 1024:
+            raise ValidationError({'image': 'Provide a file of at most 10 MiB.'})
         digest = hashlib.sha256()
         for chunk in image.chunks():
             digest.update(chunk)
@@ -584,7 +604,7 @@ class EvidenceView(APIView):
         saved_name = None
         try:
             with transaction.atomic():
-                Station.objects.select_for_update().get(pk=station.pk)
+                lock_authorized_station(request, station)
                 rev = authorized_revision(request, revision_id)
                 if rev.status != 'draft' or (rev.draft_owner_id or rev.created_by_id) != request.user.id:
                     raise Http404
@@ -610,7 +630,7 @@ class EvidenceView(APIView):
                     raise ValidationError({'financial_fact': 'Financial fact must belong to this draft.'})
                 evidence = StageEvidence(revision=rev, reading_id=reading_id, delivery_id=delivery_id, financial_fact_id=financial_fact_id, uploaded_by=request.user, request_key=key, sha256=digest.hexdigest())
                 try:
-                    evidence.file.save(image.name, image, save=False)
+                    evidence.file.save(f'{uuid.uuid4().hex}-{image.name[-40:]}', image, save=False)
                 except Exception:
                     logger.exception('Evidence upload write failed')
                     raise EvidenceStorageUnavailable()
@@ -637,14 +657,14 @@ class EvidenceRecoveryView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def get(self, request, evidence_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
         if evidence is None:
             raise Http404
         return Response(list(evidence.recoveries.order_by('id').values('id', 'actor_id', 'recorded_at', 'action')))
 
     def post(self, request, evidence_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         image = request.FILES.get('image')
         if not image:
             raise ValidationError({'image': 'Provide the original file.'})
@@ -653,7 +673,7 @@ class EvidenceRecoveryView(APIView):
             digest.update(chunk)
         image.seek(0)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             evidence = StageEvidence.objects.select_related('revision').filter(pk=evidence_id, revision__day__station=station).first()
             if evidence is None:
                 raise Http404
@@ -707,7 +727,7 @@ class EvidenceDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
         if evidence is None:
             raise Http404
@@ -725,9 +745,9 @@ class EvidenceDownloadView(APIView):
         return response
 
     def delete(self, request, evidence_id):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             evidence = StageEvidence.objects.select_related('revision').filter(pk=evidence_id, revision__day__station=station).first()
             if evidence is None or evidence.revision.status != 'draft' or (evidence.revision.draft_owner_id or evidence.revision.created_by_id) != request.user.id:
                 raise Http404
@@ -735,7 +755,7 @@ class EvidenceDownloadView(APIView):
                 raise EvidenceConflict('Evidence with recovery history cannot be deleted.')
             storage, name = evidence.file.storage, evidence.file.name
             evidence.delete()
-            transaction.on_commit(lambda: storage.delete(name))
+            transaction.on_commit(lambda: storage.delete(name), robust=True)
         return Response(status=204)
 
 
@@ -743,7 +763,7 @@ class OfficialView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date, stage):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         if stage not in ('operational', 'financial'):
             raise Http404
         rev = official_revisions(station).filter(day__trading_date=query_date(trading_date), stage=stage).select_related('day').first()
@@ -757,13 +777,13 @@ class HistoricalEquipmentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station = station_for(request.user)
+        station = station_for(request.user, request=request)
         day = query_date(trading_date)
         rows = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=day).order_by('-id')
         return Response(list(rows.values('id', 'trading_date', 'nozzle_ids', 'tank_ids', 'reason', 'recorded_by_id', 'recorded_at', 'supersedes_id')))
 
     def post(self, request, trading_date):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         day = query_date(trading_date)
         from ..services.stage_deadlines import LAGOS
         if day >= timezone.localdate(timezone=LAGOS):
@@ -780,7 +800,9 @@ class HistoricalEquipmentView(APIView):
             if len(values[name]) != len(set(values[name])):
                 raise ValidationError({name: 'Duplicate equipment IDs are not allowed.'})
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
+            from ..services.month_closure import require_open
+            require_open(station, day, onward=True)
             if StageRevision.objects.filter(day__station=station, day__trading_date=day, stage='operational', status='submitted', needs_equipment_review=False, needs_legacy_review=False).exists():
                 raise ValidationError({'detail': 'An operational submission already exists; historical configuration cannot be changed.'})
             latest = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=day).order_by('-id').first()
@@ -798,7 +820,7 @@ class DraftHandoverView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, revision_id):
-        station = station_for(request.user, write=True)
+        station = station_for(request.user, request=request, write=True)
         class Input(serializers.Serializer):
             manager = serializers.IntegerField(min_value=1)
             reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
@@ -808,7 +830,7 @@ class DraftHandoverView(APIView):
         data.is_valid(raise_exception=True)
         values = data.validated_data
         with transaction.atomic():
-            Station.objects.select_for_update().get(pk=station.pk)
+            lock_authorized_station(request, station)
             rev = authorized_revision(request, revision_id)
             existing = DraftHandover.objects.filter(revision=rev, request_key=values['idempotency_key']).first()
             if existing:
@@ -819,8 +841,10 @@ class DraftHandoverView(APIView):
                 raise ValidationError({'detail': 'Only drafts can be handed over.'})
             if rev.version != values['expected_version']:
                 raise ValidationError({'expected_version': 'Draft has changed; reload before handover.'})
-            manager = User.objects.filter(pk=values['manager'], station=station, role=User.Role.MANAGER, is_active=True).first()
-            if manager is None:
+            manager = User.objects.select_for_update(no_key=True).filter(
+                pk=values['manager'], role=User.Role.MANAGER
+            ).first()
+            if manager is None or not can_access_station(manager, station):
                 raise ValidationError({'manager': 'Choose an active manager assigned to this station.'})
             old_owner = rev.draft_owner or rev.created_by
             if old_owner.pk == manager.pk:

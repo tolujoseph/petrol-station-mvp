@@ -24,7 +24,7 @@ class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
     def test_pre_0038_mixed_same_classification_with_evidence_recovers_through_0039(self):
         old=[('daily_ops','0037_invalidate_financial_coverage_results')]
         through=[('daily_ops','0039_financialcorrectionreview')]
-        latest=[('daily_ops','0043_financialambiguityresolution_impact_recovery_at_and_more')]
+        latest=[('daily_ops','0062_accessadministrationevent')]
         ex=MigrationExecutor(connection); ex.migrate(old); apps=ex.loader.project_state(old).apps
         Station=apps.get_model('daily_ops','Station'); OldUser=apps.get_model('daily_ops','User')
         Day=apps.get_model('daily_ops','TradingDay'); Rev=apps.get_model('daily_ops','StageRevision')
@@ -114,7 +114,7 @@ class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
 
     def test_prior_untrusted_links_preserve_audit_without_inheriting_unrelated_evidence(self):
         old=[('daily_ops','0040_financiallineagerecovery')]
-        new=[('daily_ops','0043_financialambiguityresolution_impact_recovery_at_and_more')]
+        new=[('daily_ops','0062_accessadministrationevent')]
         ex=MigrationExecutor(connection); ex.migrate(old); apps=ex.loader.project_state(old).apps
         Station=apps.get_model('daily_ops','Station'); OldUser=apps.get_model('daily_ops','User')
         Day=apps.get_model('daily_ops','TradingDay'); Rev=apps.get_model('daily_ops','StageRevision')

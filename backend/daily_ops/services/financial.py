@@ -2,10 +2,13 @@
 from collections import defaultdict
 from decimal import Decimal
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
-from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductSettings, ProductReconciliationSettings, Station, Tank, Nozzle
+from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductSettings, ProductReconciliationSettings, Tank, Nozzle
 from .calculations import resolve_price
 from .physical import serial
+from .access import lock_station_for_actor
+from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
 from .financial_facts import effective_facts
 
@@ -13,7 +16,11 @@ ZERO = Decimal('0')
 SALES = {'gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales'}
 
 
+@transaction.atomic
 def invalidate(station, day, reason):
+    require_open(station, day, onward=True)
+    from .recalculation_obligations import invalidate_obligations
+    invalidate_obligations(station, day, 'financial', reason)
     FinancialCalculation.objects.filter(station=station, trading_date__gte=day, current=True).update(current=False, invalidated_at=timezone.now(), invalidation_reason=reason)
 
 
@@ -175,8 +182,9 @@ def calculate(station, day, op, fin, physical):
 
 
 @transaction.atomic
-def calculate_day(station, day, actor):
-    Station.objects.select_for_update().get(pk=station.pk)
+def _calculate_day(station, day, actor):
+    station = lock_station_for_actor(station, actor)
+    require_open(station, day)
     revisions = official_revisions(station).filter(day__trading_date=day)
     op = revisions.filter(stage='operational').first()
     fin = revisions.filter(stage='financial').first()
@@ -186,10 +194,31 @@ def calculate_day(station, day, actor):
     if previous and previous.operational_revision_id == (op.id if op else None) and previous.financial_revision_id == (fin.id if fin else None) and previous.physical_calculation_id == (physical.id if physical else None):
         from .financial_impact import attach_matching_impact
         attach_matching_impact(previous)
+        from .recalculation_obligations import record_attempt
+        record_attempt(station, day, 'financial', actor, result=previous)
         return previous, False
     payload = calculate(station, day, op, fin, physical)
     if previous: invalidate(station, day, 'Superseded by new financial calculation.')
     result = FinancialCalculation.objects.create(station=station, trading_date=day, operational_revision=op, financial_revision=fin, physical_calculation=physical, calculated_by=actor, status=payload['status'], payload=payload)
     from .financial_impact import attach_matching_impact
     attach_matching_impact(result)
+    from .recalculation_obligations import record_attempt
+    record_attempt(station, day, 'financial', actor, result=result)
     return result, True
+
+
+def calculate_day(station, day, actor):
+    try:
+        return _calculate_day(station, day, actor)
+    except (Http404, ClosedAccountingMonth):
+        raise
+    except Exception:
+        import logging
+        try:
+            from .recalculation_obligations import record_attempt
+            record_attempt(station, day, 'financial', actor, failure='Financial calculation failed; retry later.')
+        except (Http404, ClosedAccountingMonth):
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to record financial calculation failure')
+        raise
