@@ -126,6 +126,12 @@ elif os.environ.get('DJANGO_DB_ENGINE', 'sqlite').lower() != 'sqlite':
     raise ValueError('DJANGO_DB_ENGINE must be sqlite or postgresql.')
 
 
+# Preserve the deployed Neon connection URL, including TLS and pooler options.
+if os.environ.get('DATABASE_URL'):
+    from .database import database_config
+    DATABASES['default'] = database_config(os.environ['DATABASE_URL'], BASE_DIR / 'db.sqlite3')
+
+
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
 

@@ -55,3 +55,29 @@ verify service account access. [Cloud Run secrets](https://docs.cloud.google.com
 The production configuration, services, credentials and network behavior need
 verification in the release environment. Local verification status is in
 [RELEASE_READINESS.md](RELEASE_READINESS.md).
+
+## Existing Omesh Cloud Run service
+
+The existing service uses the Secret Manager `petrol-station-database-url` Neon
+connection URL. `DATABASE_URL` takes precedence over the split database variables
+and preserves TLS/channel-binding and transaction-pooler settings.
+
+Stage without moving traffic using
+`EVIDENCE_BUCKET=petrol-station-evidence-869202842466 python3 scripts/stage-gcp.py`
+from the repository root. The bucket must already be private, have its sentinel
+at `_health/sentinel`, and allow the existing runtime service account object access.
+The script preserves the service's secret key and origin configuration. Migrations
+are deliberately a separate step; back up first and rehearse them on a restore.
+
+Migration 0063 preserves the existing named POS, credit, transfer, expense and
+deposit columns as financial field versions. It leaves old tables untouched.
+Ambiguous classifications stop migration for explicit review. Existing users retain
+their station access and passwords; sessions require signing in again because the
+upgrade includes access state in the session hash. Do not invent tank capacities,
+pump mappings, nozzle counts or opening readings during deployment. Configure them
+with the owner before relying on physical reconciliation.
+
+Keep the previous revision recorded and route traffic explicitly to the validated
+revision only after the production migrations, health checks, authenticated reads
+and coordinated frontend checks pass. A no-traffic revision still uses the live
+database: acceptance writes belong on isolated fixtures, not the live station.
