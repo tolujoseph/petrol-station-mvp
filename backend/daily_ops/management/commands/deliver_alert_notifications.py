@@ -12,7 +12,7 @@ class Command(BaseCommand):
         parser.add_argument('--limit',type=int,default=100)
 
     def handle(self, *args, **options):
-        if not settings.DEBUG and settings.MAILERS['default']['BACKEND'].endswith('.console.EmailBackend'):
+        if not settings.DEBUG and settings.MAILERS['default']['BACKEND'] in ('django.core.mail.backends.console.EmailBackend', 'config.mail.UnconfiguredEmailBackend'):
             raise CommandError('Configure a delivery backend before running this worker outside debug mode.')
         ids=list(NotificationOutbox.objects.filter(alert__station_id=options['station'],status__in=['pending','failed']).order_by('id').values_list('id',flat=True)[:max(0,min(options['limit'],1000))])
         counts={}

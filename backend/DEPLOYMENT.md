@@ -81,3 +81,8 @@ Keep the previous revision recorded and route traffic explicitly to the validate
 revision only after the production migrations, health checks, authenticated reads
 and coordinated frontend checks pass. A no-traffic revision still uses the live
 database: acceptance writes belong on isolated fixtures, not the live station.
+
+If SMTP is not configured, the production mail backend fails explicitly and
+notifications remain retryable. It never prints notification contents or marks
+console output as delivered. Configure the approved sender and SMTP credentials
+before enabling scheduled email delivery; dashboard alerts remain available.
