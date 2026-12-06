@@ -27,5 +27,6 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as config:
     subprocess.run(['gcloud', 'run', 'deploy', service, '--project', project, '--region', region,
                     '--source', str(Path(__file__).resolve().parent.parent / 'backend'),
                     '--no-traffic', '--tag', 'owner-upgrade', '--env-vars-file', config.name,
+                    '--startup-probe', 'httpGet.path=/health/live/,httpGet.port=8080,timeoutSeconds=5,periodSeconds=10,failureThreshold=10',
                     '--update-secrets', 'DATABASE_URL=petrol-station-database-url:latest,CLOUDINARY_URL=petrol-station-cloudinary-url:latest',
                     '--quiet'], check=True)

@@ -9,8 +9,9 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY manage.py ./
 COPY config ./config
 COPY daily_ops ./daily_ops
-RUN DJANGO_SECRET_KEY=build-time-static-files-only .venv/bin/python manage.py collectstatic --noinput
+RUN DJANGO_SECRET_KEY=build-time-static-files-only .venv/bin/python manage.py collectstatic --noinput \
+    && chown -R 10001:10001 /app/staticfiles
 USER 10001:10001
 ENV DJANGO_PRODUCTION=True
 ENV PATH="/app/.venv/bin:$PATH"
-CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8080} --threads 4 --timeout 120 --forwarded-allow-ips=''"]
+CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8080} --threads 4 --timeout 120 --no-control-socket --forwarded-allow-ips=''"]
