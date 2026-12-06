@@ -28,3 +28,14 @@ def ready(request):
     except Exception:
         return JsonResponse({'status': 'unavailable', 'database': 'ok', 'storage': 'unavailable'}, status=503)
     return JsonResponse({'status': 'ok', 'database': 'ok', 'storage': 'ok'})
+
+
+class LivenessProbeMiddleware:
+    """Cloud Run probes use an internal Host; liveness exposes no application data."""
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if request.path == '/health/live/':
+            return live(request)
+        return self.get_response(request)

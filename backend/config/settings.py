@@ -63,6 +63,7 @@ INSTALLED_APPS = [
 AUTH_USER_MODEL = "daily_ops.User"
 
 MIDDLEWARE = [
+    'config.health.LivenessProbeMiddleware',
     'config.proxy.TrustedProxyTLSMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
