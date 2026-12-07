@@ -65,10 +65,10 @@ class PhysicalAuditFixTests(TestCase):
         self.assertEqual(group['capacity_snapshot'], self.rev.equipment_snapshot_id)
         self.assertIsNone(group['sales_related_tank_volume'])
 
-    def test_unknown_capacity_requires_owner_attestation_and_preserves_history(self):
+    def test_optional_capacity_attestation_preserves_history(self):
         snap = self.rev.equipment_snapshot; snap.tank_capacities = None; snap.save()
         before = self.run_calc()
-        self.assertEqual(before.status, 'incomplete')
+        self.assertEqual(before.status, 'available')
         url = f'/api/station/equipment/tanks/{self.tank.pk}/capacity-attestations/'
         manager = User.objects.create_user(username='capacitymanager', station=self.station, role='manager')
         self.client.force_authenticate(manager)
@@ -119,7 +119,7 @@ class PhysicalAuditFixTests(TestCase):
 
     def test_absent_null_and_invalid_capacities_are_unknown(self):
         snapshot = self.rev.equipment_snapshot
-        cases = [None, {}, {str(self.tank.pk): None}, {str(self.tank.pk): ''},
+        cases = [{str(self.tank.pk): ''},
                  {str(self.tank.pk): 'not-a-number'}, {str(self.tank.pk): '-1'},
                  {str(self.tank.pk): 'NaN'}, {str(self.tank.pk): 'Infinity'},
                  {str(self.tank.pk): True}, {str(self.tank.pk): []},
@@ -145,10 +145,10 @@ class PhysicalAuditFixTests(TestCase):
         delivery = StageDelivery.objects.create(revision=self.rev, tank=self.tank, delivery_date=self.day.trading_date, purchased=20, received=19)
         evidence = StageEvidence.objects.create(revision=self.rev, delivery=delivery, file='evidence/invoice.pdf', uploaded_by=self.user, request_key=uuid.uuid4(), sha256='a'*64)
         before = self.run_calc(); group = before.payload['tank_groups'][0]
-        self.assertFalse(group['capacity_known']); self.assertIsNone(group['sales_related_tank_volume'])
+        self.assertFalse(group['capacity_known']); self.assertEqual(Decimal(group['sales_related_tank_volume']), 119)
         self.assertEqual(Decimal(group['known_delivered_subtotal']), 19)
         inventory = self.client.get('/api/station/inventory/').data
-        self.assertFalse(inventory['movement_totals_complete']); self.assertIsNone(inventory['stock_depletion'])
+        self.assertTrue(inventory['movement_totals_complete']); self.assertEqual(Decimal(inventory['stock_depletion']), 119)
         self.tank.capacity = 5000; self.tank.save()
         self.assertFalse(calculate(self.rev)['tank_groups'][0]['capacity_known'])
         url = f'/api/station/equipment/tanks/{self.tank.pk}/capacity-attestations/'
@@ -172,7 +172,7 @@ class PhysicalAuditFixTests(TestCase):
         self.assertFalse(result['deliveries'][0]['attribution_valid'])
         self.assertIsNone(group['delivered']); self.assertIsNone(group['tank_movement'])
         self.assertIsNone(group['sales_related_tank_volume'])
-        self.assertEqual(len(group['reasons']), 2)
+        self.assertEqual(len(group['reasons']), 1)
         self.assertIsNone(result['products'][0]['chargeable_pump_volume'])
         self.assertFalse(self.client.get('/api/station/inventory/').data['movement_totals_complete'])
         self.assertTrue(StageDelivery.objects.filter(pk=delivery.pk).exists())
@@ -240,9 +240,9 @@ class DeliveryCorrectionAuditTests(TestCase):
         revision = self.submit(revision)
         physical_url = '/api/trading-days/2026-02-01/physical/'
         initial = self.api.post(physical_url)
-        self.assertEqual(initial.data['status'], 'incomplete')
+        self.assertEqual(initial.data['status'], 'available')
         self.assertFalse(initial.data['tank_groups'][0]['capacity_known'])
-        self.assertIsNone(initial.data['tank_groups'][0]['sales_related_tank_volume'])
+        self.assertEqual(Decimal(initial.data['tank_groups'][0]['sales_related_tank_volume']), 1200)
         attest_url = f'/api/station/equipment/tanks/{self.tank.id}/capacity-attestations/'
         data = {'trading_date':'2026-02-01', 'capacity':'2000', 'reason':'Original tank records'}
         self.assertEqual(self.api.post(attest_url, data, format='json').status_code, 404)

@@ -285,3 +285,22 @@ class PhysicalMigrationTests(TransactionTestCase):
         self.assertEqual(apps.get_model('daily_ops', 'DailyEntry').objects.get(pk=entry.id).notes, 'legacy')
         self.assertEqual(apps.get_model('daily_ops', 'StageRevision').objects.get(pk=stage.id).notes, 'stage')
         self.assertFalse(apps.get_model('daily_ops', 'PhysicalCalculation').objects.exists())
+
+
+class OptionalCapacityTests(TestCase):
+    setUp = PhysicalTests.setUp
+    def test_unconfigured_capacity_does_not_block_reconciliation(self):
+        from daily_ops.services.physical import calculate
+        snapshot = self.rev.equipment_snapshot
+        for capacities in (None, {}, {str(self.tank.pk): None}):
+            with self.subTest(capacities=capacities):
+                snapshot.tank_capacities = capacities
+                snapshot.save(update_fields=['tank_capacities'])
+                self.rev.equipment_snapshot = snapshot
+                result = calculate(self.rev)
+                self.assertEqual(result['status'], 'available')
+                tank = result['tank_groups'][0]
+                self.assertFalse(tank['capacity_known'])
+                self.assertIsNone(tank['capacity_utilisation'])
+                self.assertEqual(Decimal(tank['sales_related_tank_volume']), Decimal('100'))
+                self.assertEqual(Decimal(tank['raw_difference']), Decimal('4.25'))

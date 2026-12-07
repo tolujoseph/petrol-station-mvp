@@ -56,7 +56,7 @@ def capacity_for(revision, tank):
         DecimalValidator(max_digits=14, decimal_places=2)(capacity)
     except (InvalidOperation, ValueError, TypeError, ValidationError):
         capacity = None
-    return capacity, capacity is not None, snapshot if not attestation else None, attestation
+    return capacity, capacity is not None, snapshot if not attestation else None, attestation, value is not None and capacity is None
 
 
 def threshold_for(station, tank, day, snapshot=None):
@@ -133,9 +133,9 @@ def calculate(revision):
         reasons.append('A delivery or movement refers to a tank without an applicable reading.')
     for r in trows.values():
         tank, why = r.tank, []
-        capacity, known, snapshot, attestation = capacity_for(revision, tank)
+        capacity, known, snapshot, attestation, capacity_invalid = capacity_for(revision, tank)
         threshold, threshold_snapshot, threshold_attestation = threshold_for(station, tank, day, revision.equipment_snapshot)
-        if not known: why.append('Historical tank capacity is unknown; an owner must attest it for this date.')
+        if capacity_invalid: why.append('Recorded historical tank capacity is invalid; an owner must correct it for this date.')
         settings = ProductReconciliationSettings.objects.filter(station=station, product_type=tank.product_type, effective_from__lte=day).order_by('-effective_from', '-id').first()
         related_pumps = [p for p in pumps if p['tank'] == tank.id]
         # An unmapped pump cannot safely be allocated to any tank of its product.
@@ -167,7 +167,7 @@ def calculate(revision):
         chargeable = raw_pump-returned-through if valid else None
         raw_valid = (r.opening is not None and not r.opening_gap and not getattr(r, '_opening_invalidated', False) and not unassigned
                      and all(p['status'] == 'available' for p in related_pumps) and raw_tank is not None and raw_tank >= ZERO
-                     and known and not opening_exceeded and not closing_exceeded)
+                     and not capacity_invalid and not opening_exceeded and not closing_exceeded)
         raw_diff = raw_pump-raw_tank if raw_valid else None
         calibration = sales*settings.calibration_rate if valid else None
         expected = sales+calibration if valid else None

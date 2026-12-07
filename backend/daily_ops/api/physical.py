@@ -63,7 +63,7 @@ class InventoryView(APIView):
             day = legacy.daily_entry.entry_date if use_legacy else (reading.revision.day.trading_date if reading else None)
             calc = PhysicalCalculation.objects.filter(station=station, trading_date=day, revision_id=reading.revision_id, current=True).first() if reading and not use_legacy else None
             component = next((x for x in calc.payload['tank_groups'] if x['tank'] == tank.id), None) if calc else None
-            historical_capacity, capacity_known, _, _ = capacity_for(reading.revision, tank) if reading and not use_legacy else (None, False, None, None)
+            historical_capacity, capacity_known, _, _, _ = capacity_for(reading.revision, tank) if reading and not use_legacy else (None, False, None, None, False)
             historical_threshold, threshold_snapshot, threshold_attestation = threshold_for(station, tank, day, reading.revision.equipment_snapshot if reading and not use_legacy else None) if day else (None, None, None)
             movement_reasons = []
             if calc and not calc.payload.get('totals_complete'):

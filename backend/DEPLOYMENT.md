@@ -86,3 +86,25 @@ If SMTP is not configured, the production mail backend fails explicitly and
 notifications remain retryable. It never prints notification contents or marks
 console output as delivered. Configure the approved sender and SMTP credentials
 before enabling scheduled email delivery; dashboard alerts remain available.
+
+### Confirmed equipment cutover (7 December 2026)
+
+The owner confirmed four physical pumps and eight nozzles. PMS Pump 1 draws from
+Pit 1, PMS Pumps 2 and 3 from Pit 2, and the AGO pump from Pit 3. Pair the old PMS
+meter records 1–2, 3–4 and 5–6 respectively; pair the two old AGO records together.
+`configure_omesh_equipment --station 1 --actor omesh-owner --effective-from 2026-12-07`
+rehearses this conversion without committing. Add `--apply` for the cutover.
+The command preserves all legacy pumps/readings/evidence, deactivates the old meter
+records, creates explicitly labelled nozzles and dated pump mappings, and records
+an equipment snapshot. It rejects conflicting existing equipment or stage revisions.
+
+Tank capacity is optional: an unconfigured capacity does not block reconciliation.
+Capacity utilisation remains unknown; supplied invalid capacities and readings
+above a known capacity still require review. Do not invent opening readings.
+
+Use a direct (unpooled) Neon connection for backups and management commands.
+The direct hostname omits `-pooler`; keep credentials and TLS options unchanged.
+`pg_dump` changes session settings and must not run through the application's
+transaction pool. Keep the original custom dump; if restoring to stock PostgreSQL,
+provider-specific `pg_attver` column metadata may need stripping from the local SQL
+copy only. Never change source records or the original backup for this compatibility.
