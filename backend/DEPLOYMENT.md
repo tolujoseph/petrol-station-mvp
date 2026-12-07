@@ -108,3 +108,6 @@ The direct hostname omits `-pooler`; keep credentials and TLS options unchanged.
 transaction pool. Keep the original custom dump; if restoring to stock PostgreSQL,
 provider-specific `pg_attver` column metadata may need stripping from the local SQL
 copy only. Never change source records or the original backup for this compatibility.
+The conversion also carries forward existing calibration rates and physical/money
+tolerances into per-product settings. The old unused adjustment tolerance is not
+reinterpreted; the upgrade's explicit calibration-rate tolerance default applies.

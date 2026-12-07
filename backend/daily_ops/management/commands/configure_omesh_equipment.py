@@ -2,8 +2,8 @@
 import json
 from datetime import date
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
-from daily_ops.models import Station, User, Pump, Tank, Nozzle, PumpTankMapping, StageRevision
+from django.db import transaction, connection
+from daily_ops.models import Station, User, Pump, Tank, Nozzle, PumpTankMapping, StageRevision, ReconciliationSettings, ProductReconciliationSettings
 from daily_ops.services.stages import capture_equipment_snapshot
 
 # Each legacy Pump was a single cumulative meter (now explicitly a nozzle).
@@ -63,6 +63,25 @@ class Command(BaseCommand):
                 legacy.save(update_fields=['active'])
         if Pump.objects.filter(station=station, active=True).count() != 4 or Nozzle.objects.filter(pump__station=station, active=True).count() != 8:
             raise CommandError('Unexpected equipment outside the confirmed four-pump/eight-nozzle layout.')
+        # Preserve existing station calculation settings for both product versions.
+        # adjustment_tolerance was unused in the old calculation; keep the upgrade's
+        # explicit calibration-rate tolerance default rather than reinterpret it.
+        for previous in ReconciliationSettings.objects.filter(station=station):
+            if previous.adjustment_divisor <= 0:
+                raise CommandError('Existing reconciliation divisor needs owner review.')
+            columns = {column.name for column in connection.introspection.get_table_description(connection.cursor(), 'daily_ops_reconciliationsettings')}
+            financial = ProductReconciliationSettings._meta.get_field('financial_tolerance').get_default()
+            if 'financial_tolerance' in columns:
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT financial_tolerance FROM daily_ops_reconciliationsettings WHERE id = %s', [previous.pk])
+                    financial = cursor.fetchone()[0]
+            for product in ('PMS', 'AGO'):
+                settings, created = ProductReconciliationSettings.objects.get_or_create(
+                    station=station, product_type=product, effective_from=previous.effective_from,
+                    defaults={'calibration_rate': previous.adjustment_factor / previous.adjustment_divisor,
+                              'physical_tolerance': previous.physical_tolerance,
+                              'financial_tolerance': financial, 'created_by': actor})
+                settings.full_clean()
         if not station.equipment_snapshots.filter(effective_from=day).exists():
             capture_equipment_snapshot(station, actor, day)
         self.stdout.write(json.dumps({'applied': options['apply'], 'effective_from':str(day), 'equipment':report}, indent=2))
