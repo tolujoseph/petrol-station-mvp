@@ -1,15 +1,21 @@
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 from daily_ops.models import (
     FinancialTransaction,
     FuelDelivery,
     ProductSettings,
+    ProductPrice,
     PumpReading,
     ReconciliationSettings,
     TankReading,
+    VerifiedOpening,
 )
 from .querysets import official_daily_entry_ids
+
+class MissingOpeningError(ValueError):
+    """No reliable opening exists for the legacy aggregate calculation."""
 
 
 def calculate_pump_volume(reading: PumpReading) -> Decimal:
@@ -29,9 +35,12 @@ def calculate_pump_volume(reading: PumpReading) -> Decimal:
     )
 
     if previous_reading is None:
-        return Decimal("0.00")
+        raise MissingOpeningError(f'No previous official pump reading exists for {reading.pump.label}; nozzle openings cannot be inferred as a pump reading.')
 
-    return reading.closing_reading - previous_reading.closing_reading
+    movement = reading.closing_reading - previous_reading.closing_reading
+    if movement < 0:
+        raise ValueError(f'Negative pump movement for {reading.pump.label}; review readings.')
+    return movement
 
 
 def calculate_tank_movement(reading: TankReading) -> Decimal:
@@ -51,9 +60,12 @@ def calculate_tank_movement(reading: TankReading) -> Decimal:
     )
 
     if previous_reading is None:
-        return Decimal("0.00")
-
-    opening_stock = previous_reading.closing_reading
+        verified = VerifiedOpening.objects.filter(tank=reading.tank, trading_date=reading.daily_entry.entry_date).order_by('-verified_at', '-id').first()
+        if verified is None:
+            raise MissingOpeningError(f'No verified tank opening exists for {reading.tank.label} on this trading date.')
+        opening_stock = verified.reading
+    else:
+        opening_stock = previous_reading.closing_reading
 
     deliveries = FuelDelivery.objects.filter(
         tank=reading.tank,
@@ -65,7 +77,10 @@ def calculate_tank_movement(reading: TankReading) -> Decimal:
         Decimal("0.00"),
     )
 
-    return opening_stock + total_deliveries - reading.closing_reading
+    movement = opening_stock + total_deliveries - reading.closing_reading
+    if movement < 0:
+        raise ValueError(f'Negative tank movement for {reading.tank.label}; review readings and deliveries.')
+    return movement
 
 
 def reconcile_physical_volume(
@@ -110,15 +125,23 @@ def get_product_settings(
     product_type,
     entry_date,
 ) -> ProductSettings | None:
-    return (
-        ProductSettings.objects.filter(
-            station=station,
-            product_type=product_type,
-            effective_from__lte=entry_date,
-        )
-        .order_by("-effective_from")
-        .first()
-    )
+    selling = resolve_price(station, product_type, ProductPrice.Kind.SELLING, entry_date)
+    landing = resolve_price(station, product_type, ProductPrice.Kind.LANDING, entry_date)
+    if selling['amount'] is None or landing['amount'] is None:
+        return None
+    return SimpleNamespace(selling_price=selling['amount'], landing_cost=landing['amount'], selling_price_id=selling['price_id'], landing_cost_id=landing['price_id'])
+
+
+def resolve_price(station, product_type, kind, entry_date):
+    """Resolve each price independently, including preserved legacy records."""
+    price = ProductPrice.objects.filter(station=station, product_type=product_type, kind=kind, effective_from__lte=entry_date, is_current=True).order_by('-effective_from').first()
+    legacy = ProductSettings.objects.filter(station=station, product_type=product_type, effective_from__lte=entry_date).order_by('-effective_from').first()
+    if price and (not legacy or price.effective_from >= legacy.effective_from):
+        return {'amount': price.amount, 'price_id': price.id, 'invalid_legacy': False}
+    if legacy:
+        value = legacy.selling_price if kind == ProductPrice.Kind.SELLING else legacy.landing_cost
+        return {'amount': value if value >= 0 else None, 'price_id': None, 'invalid_legacy': value < 0}
+    return {'amount': None, 'price_id': None, 'invalid_legacy': False}
 
 
 def get_reconciliation_settings(

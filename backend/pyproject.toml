@@ -5,8 +5,13 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "dj-database-url>=3.0,<4",
     "django>=6.1.1",
     "django-cors-headers>=4.9.0",
-    "djangorestframework>=3.18.1",
-    "pillow>=12.3.0",
+    "django-storages[google]>=1.14,<2",
+    "djangorestframework>=3.18.2",
+    "gunicorn>=23,<27",
+    "pillow>=13.0.0",
+    "psycopg[binary]>=3.2,<4",
+    "whitenoise>=6.8,<7",
 ]

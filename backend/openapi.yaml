@@ -1,0 +1,222 @@
+openapi: 3.1.0
+info:
+  title: Petrol Station API browser bootstrap
+  version: '1.0'
+  description: |
+    Session, station selection and trading-day status. See API.md for the remaining workflows.
+    Supply X-Station-ID to select an authorised station on station-scoped requests.
+    Omit it on GET /auth/me/ when obtaining the default platform identity,
+    on GET /auth/organizations/ when listing globally, and on platform
+    administration requests under /security/, including station grant
+    management and membership deactivation. Global organisation listing and
+    platform /security/ endpoints return 404 if the header is present.
+    Owners acting within a station retain their
+    selected-station context.
+servers:
+  - url: /api
+security:
+  - session: []
+paths:
+  /auth/csrf/:
+    get:
+      operationId: getCsrfToken
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/CsrfToken'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /auth/login/:
+    post:
+      operationId: login
+      security:
+        - csrf: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string, maxLength: 150}
+                password: {type: string, maxLength: 4096, writeOnly: true}
+      responses:
+        '200':
+          $ref: '#/components/responses/CsrfToken'
+        '400': {description: Invalid request fields}
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              example: {detail: Invalid credentials.}
+        '403': {description: CSRF check failed}
+        '429': {description: Login attempts exceeded the current limit}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /auth/logout/:
+    post:
+      operationId: logout
+      security:
+        - session: []
+          csrf: []
+      responses:
+        '200':
+          description: Session cleared
+          content:
+            application/json:
+              example: {detail: Signed out.}
+        '403': {description: Session or CSRF check failed}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /auth/me/:
+    get:
+      operationId: getCurrentUser
+      parameters:
+        - $ref: '#/components/parameters/Station'
+      responses:
+        '200':
+          description: Current user and station context
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, username, role, station, station_id, organization_id, platform_capabilities]
+                properties:
+                  id: {type: integer}
+                  username: {type: string}
+                  role: {$ref: '#/components/schemas/Role'}
+                  station: {type: [string, 'null']}
+                  station_id: {type: [integer, 'null']}
+                  organization_id: {type: [integer, 'null']}
+                  platform_capabilities:
+                    type: object
+                    required: [access_administration, security_audit, security_monitoring]
+                    properties:
+                      access_administration: {type: boolean}
+                      security_audit: {type: boolean}
+                      security_monitoring: {type: boolean}
+              example:
+                id: 1
+                username: demo_owner
+                role: owner
+                station: Demo Central
+                station_id: 1
+                organization_id: 1
+                platform_capabilities: {access_administration: false, security_audit: false, security_monitoring: false}
+        '403': {description: Session required or revoked}
+        '404': {description: Requested station is unavailable to this session}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /auth/stations/:
+    get:
+      operationId: listAuthorizedStations
+      responses:
+        '200':
+          description: Active station grants and eligible legacy assignment
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stations]
+                properties:
+                  stations:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, organization_id]
+                      properties:
+                        id: {type: integer}
+                        name: {type: string}
+                        organization_id: {type: [integer, 'null']}
+        '403': {description: Session required or revoked}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /trading-days/{trading_date}/:
+    get:
+      operationId: getTradingDay
+      parameters:
+        - $ref: '#/components/parameters/Station'
+        - name: trading_date
+          in: path
+          required: true
+          schema:
+            type: string
+            format: date
+            description: Inclusive business-date range 0002-01-01 through 9998-12-31.
+      responses:
+        '200':
+          description: Independent operational and financial stage status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, trading_date, deadline, stages]
+                properties:
+                  id: {type: [integer, 'null']}
+                  trading_date: {type: string, format: date}
+                  deadline: {type: string, format: date-time}
+                  stages:
+                    type: object
+                    required: [operational, financial]
+                    properties:
+                      operational: {$ref: '#/components/schemas/StageStatus'}
+                      financial: {$ref: '#/components/schemas/StageStatus'}
+                  legacy_entries_exist: {type: boolean}
+                  legacy_entry: {type: [integer, 'null']}
+        '400': {description: Invalid trading date}
+        '403': {description: Session required or revoked}
+        '404': {description: Station or role is outside the authorised scope}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+components:
+  securitySchemes:
+    session: {type: apiKey, in: cookie, name: sessionid}
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRFToken
+      description: Submit with the matching CSRF cookie. Login rotates the token.
+  parameters:
+    Station:
+      name: X-Station-ID
+      in: header
+      required: false
+      description: |
+        Selects an authorised station for a station-scoped request. Omit for
+        default platform identity and for platform administration operations
+        described in the API overview.
+      schema: {type: integer, minimum: 1}
+  schemas:
+    Role:
+      type: string
+      enum: [manager, owner, supervisor]
+    StageStatus:
+      type: object
+      required: [state, overdue, official_revision, draft_revision]
+      properties:
+        state: {type: string, enum: [missing, draft, incomplete, submitted]}
+        overdue: {type: boolean}
+        official_revision: {type: [integer, 'null']}
+        draft_revision: {type: [integer, 'null']}
+        incomplete_revision: {type: [integer, 'null']}
+        pending_revenue_reviews: {type: integer}
+        legacy_source: {type: [integer, 'null']}
+  responses:
+    CsrfToken:
+      description: CSRF token for subsequent unsafe requests
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [csrfToken]
+            properties:
+              csrfToken: {type: string}
+    AuditUnavailable:
+      description: Security audit is temporarily unavailable
+      headers:
+        X-Request-ID:
+          schema: {type: string, format: uuid}
+      content:
+        application/json:
+          example: {detail: 'Security audit is unavailable; retry later.'}

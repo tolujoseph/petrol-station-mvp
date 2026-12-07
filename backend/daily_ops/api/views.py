@@ -1,14 +1,19 @@
 
 import uuid
+import logging
+import hashlib
+import json
 from collections import defaultdict
 from decimal import Decimal
+from datetime import date, timedelta
+import calendar
 
 from django.db import IntegrityError, transaction
+from django.db.models import Model
 from django.db.models import Q
 from django.http import FileResponse, Http404
 from django.middleware.csrf import get_token
 from django.utils import timezone
-from django.utils.dateparse import parse_date
 
 from rest_framework import status
 from rest_framework.exceptions import APIException, ValidationError
@@ -32,8 +37,13 @@ from ..models import (
     User,
 )
 from ..services.orchestration import simulate_daily_entry, save_daily_result
+from ..services.calculations import MissingOpeningError, resolve_price
 from ..services.querysets import official_daily_entry_ids
+from ..services.invalidation import invalidate_downstream_results
 from .permissions import IsManager
+from ..services.access import platform_admin
+from .business_dates import inclusive_dates, query_date
+from .foundation import lock_authorized_station, protect_results, station_for
 from .serializers import (
     DailyEntrySerializer,
     DailyResultSerializer,
@@ -43,6 +53,21 @@ from .serializers import (
     ReconciliationSettingsSerializer,
     TankSerializer,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def submission_fingerprint(validated_data):
+    def normalize(value):
+        if isinstance(value, Model):
+            return value.pk
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        return str(value) if isinstance(value, Decimal) or hasattr(value, 'isoformat') else value
+    encoded = json.dumps(normalize(validated_data), sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class CsrfTokenView(APIView):
@@ -61,27 +86,57 @@ class CurrentUserView(APIView):
 
     def get(self, request):
         user = request.user
+        station = None
+        if user.station_id or request.headers.get('X-Station-ID'):
+            try: station = station_for(user, request=request, review=True)
+            except Http404:
+                if request.headers.get('X-Station-ID'): raise
 
+        has_platform_access = platform_admin(user)
         return Response({
             "id": user.id,
             "username": user.username,
             "role": user.role,
-            "station": user.station.name if user.station else None,
-            "station_id": user.station_id,
+            "station": station.name if station else None,
+            "station_id": station.id if station else None,
+            "organization_id": station.organization_id if station else None,
+            "platform_capabilities": {
+                "access_administration": has_platform_access,
+                "security_audit": has_platform_access,
+                "security_monitoring": has_platform_access,
+            },
         })
+
+
+class AuthorizedStationsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from ..models import Station
+        user = request.user
+        if not user.is_active or user.role not in (User.Role.OWNER, User.Role.MANAGER, User.Role.SUPERVISOR):
+            raise Http404
+        assigned = Station.objects.filter(organization__active=True,
+            organization__memberships__user=user, organization__memberships__active=True,
+            organization__memberships__role=user.role, assignments__user=user,
+            assignments__active=True, assignments__role=user.role).distinct()
+        rows = list(assigned.order_by('id').values('id','name','organization_id'))
+        if user.station_id and user.station.organization_id is None:
+            rows.append({'id':user.station_id,'name':user.station.name,'organization_id':None})
+        return Response({'stations':rows})
 
 
 class StationEquipmentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             return Response(
                 {"detail": "Your account is not assigned to a station."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        station = request.user.station
+        station = station_for(request.user, request=request)
 
         pumps = Pump.objects.filter(station=station, active=True)
         tanks = Tank.objects.filter(station=station, active=True)
@@ -97,22 +152,37 @@ class StationProductSettingsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id or request.user.role not in {
+        if not station_for(request.user, request=request).id or request.user.role not in {
             User.Role.MANAGER, User.Role.OWNER
         }:
             raise Http404("Settings not found.")
         settings_rows = ProductSettings.objects.filter(
-            station=request.user.station
+            station=station_for(request.user, request=request)
         ).order_by("-effective_from", "product_type")
-        return Response(ProductSettingsSerializer(settings_rows, many=True).data)
+        if request.query_params.get('history') == 'raw':
+            return Response(ProductSettingsSerializer(settings_rows, many=True).data)
+        from ..models import ProductPrice
+        legacy = {(r.product_type, r.effective_from): r for r in settings_rows}
+        price_dates = ProductPrice.objects.filter(station=station_for(request.user, request=request), is_current=True).values_list('product_type', 'effective_from')
+        keys = set(legacy) | set(price_dates)
+        rows = []
+        for product, day in sorted(keys, key=lambda item: (item[1], item[0]), reverse=True):
+            selling = resolve_price(station_for(request.user, request=request), product, ProductPrice.Kind.SELLING, day)
+            landing = resolve_price(station_for(request.user, request=request), product, ProductPrice.Kind.LANDING, day)
+            row = legacy.get((product, day))
+            rows.append({'id': row.id if row else None, 'product_type': product, 'effective_from': day.isoformat(),
+                         'selling_price': str(selling['amount']) if selling['amount'] is not None else None,
+                         'landing_cost': str(landing['amount']) if landing['amount'] is not None else None,
+                         'invalid_legacy': selling['invalid_legacy'] or landing['invalid_legacy']})
+        return Response(rows)
 
     def post(self, request):
-        if not request.user.station_id or request.user.role != User.Role.OWNER:
+        if not station_for(request.user, request=request).id or request.user.role != User.Role.OWNER:
             raise Http404("Settings not found.")
         serializer = ProductSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         duplicate = ProductSettings.objects.filter(
-            station=request.user.station,
+            station=station_for(request.user, request=request),
             product_type=serializer.validated_data["product_type"],
             effective_from=serializer.validated_data["effective_from"],
         ).exists()
@@ -120,7 +190,20 @@ class StationProductSettingsView(APIView):
             raise ValidationError({
                 "effective_from": "Settings already exist for this product and effective date."
             })
-        instance = serializer.save(station=request.user.station)
+        try:
+            with transaction.atomic():
+                from ..models import ProductPrice
+                lock_authorized_station(request, station_for(request.user, request=request), write=True)
+                from ..services.month_closure import require_open
+                require_open(station_for(request.user, request=request), serializer.validated_data['effective_from'], onward=True)
+                protect_results(station_for(request.user, request=request), serializer.validated_data['effective_from'], include_physical=False)
+                instance = serializer.save(station=station_for(request.user, request=request))
+                from ..services.financial import invalidate as invalidate_financial
+                invalidate_financial(instance.station, instance.effective_from, f'Invalidated by legacy price settings {instance.pk}.')
+                for kind, amount in [('selling', instance.selling_price), ('landing', instance.landing_cost)]:
+                    ProductPrice.objects.create(station=instance.station, product_type=instance.product_type, kind=kind, amount=amount, effective_from=instance.effective_from, created_by=request.user)
+        except IntegrityError:
+            raise ValidationError({'effective_from': 'A price already exists for this product and effective date.'})
         return Response(ProductSettingsSerializer(instance).data, status=status.HTTP_201_CREATED)
 
 
@@ -129,42 +212,51 @@ class StationReconciliationSettingsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id or request.user.role not in {
+        if not station_for(request.user, request=request).id or request.user.role not in {
             User.Role.MANAGER, User.Role.OWNER
         }:
             raise Http404("Settings not found.")
         settings_rows = ReconciliationSettings.objects.filter(
-            station=request.user.station
+            station=station_for(request.user, request=request)
         ).order_by("-effective_from")
         return Response(ReconciliationSettingsSerializer(settings_rows, many=True).data)
 
     def post(self, request):
-        if not request.user.station_id or request.user.role != User.Role.OWNER:
+        if not station_for(request.user, request=request).id or request.user.role != User.Role.OWNER:
             raise Http404("Settings not found.")
         serializer = ReconciliationSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         duplicate = ReconciliationSettings.objects.filter(
-            station=request.user.station,
+            station=station_for(request.user, request=request),
             effective_from=serializer.validated_data["effective_from"],
         ).exists()
         if duplicate:
             raise ValidationError({
                 "effective_from": "Reconciliation settings already exist for this effective date."
             })
-        instance = serializer.save(station=request.user.station)
+        try:
+            with transaction.atomic():
+                lock_authorized_station(request, station_for(request.user, request=request), write=True)
+                from ..services.month_closure import require_open
+                require_open(station_for(request.user, request=request), serializer.validated_data['effective_from'], onward=True)
+                protect_results(station_for(request.user, request=request), serializer.validated_data['effective_from'])
+                instance = serializer.save(station=station_for(request.user, request=request))
+        except IntegrityError:
+            raise ValidationError({'effective_from': 'Reconciliation settings already exist for this effective date.'})
         return Response(ReconciliationSettingsSerializer(instance).data, status=status.HTTP_201_CREATED)
 
 
 class DailyEntryCreateView(APIView):
-    permission_classes = [IsManager]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         """List the authenticated manager's resumable drafts."""
-        drafts = DailyEntry.objects.filter(
-            station=request.user.station,
-            manager=request.user,
-            status=DailyEntry.Status.DRAFT,
-        ).order_by("-created_at")
+        if not station_for(request.user, request=request).id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
+            raise Http404
+        drafts = DailyEntry.objects.filter(station=station_for(request.user, request=request))
+        if request.user.role == User.Role.MANAGER:
+            drafts = drafts.filter(manager=request.user, status=DailyEntry.Status.DRAFT)
+        drafts = drafts.order_by('-created_at')
         return Response([self.draft_summary(entry) for entry in drafts])
 
     @staticmethod
@@ -173,128 +265,19 @@ class DailyEntryCreateView(APIView):
             "id": entry.id,
             "entry_date": entry.entry_date,
             "status": entry.status,
-            "notes": entry.notes,
+            "calculation_status": entry.calculation_status,
+            "calculation_reason": entry.calculation_reason,
+            "manager": entry.manager_id,
             "created_at": entry.created_at,
+            "submitted_at": entry.submitted_at,
+            "notes": entry.notes,
             "pump_count": entry.pump_readings.count(),
             "tank_count": entry.tank_readings.count(),
             "financial_transaction_count": entry.financial_transactions.count(),
         }
 
     def post(self, request):
-        serializer = DailyEntrySerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        raw_key = request.headers.get("Idempotency-Key")
-        idempotency_key = None
-
-        if raw_key:
-            try:
-                idempotency_key = uuid.UUID(raw_key)
-            except (ValueError, TypeError, AttributeError):
-                raise ValidationError({
-                    "Idempotency-Key": "Provide a valid UUID."
-                })
-
-        station = request.user.station
-
-        if idempotency_key:
-            existing = DailyEntry.objects.filter(
-                station=station,
-                idempotency_key=idempotency_key,
-            ).first()
-
-            if existing:
-                return self.entry_response(existing, replayed=True)
-
-        data = serializer.validated_data
-        pump_inputs = data.pop("pump_readings")
-        tank_inputs = data.pop("tank_readings")
-        transaction_inputs = data.pop("financial_transactions", [])
-        entry_date = data.pop("entry_date", timezone.localdate())
-        notes = data.pop("notes", "")
-
-        pump_ids = [item["pump"].id for item in pump_inputs]
-        tank_ids = [item["tank"].id for item in tank_inputs]
-
-        if Pump.objects.filter(
-            id__in=pump_ids,
-            station=station,
-            active=True,
-        ).count() != len(set(pump_ids)):
-            raise ValidationError({
-                "pump_readings": (
-                    "One or more pumps are invalid for this station."
-                )
-            })
-
-        if Tank.objects.filter(
-            id__in=tank_ids,
-            station=station,
-            active=True,
-        ).count() != len(set(tank_ids)):
-            raise ValidationError({
-                "tank_readings": (
-                    "One or more tanks are invalid for this station."
-                )
-            })
-
-        try:
-            with transaction.atomic():
-                entry = DailyEntry.objects.create(
-                    station=station,
-                    manager=request.user,
-                    entry_date=entry_date,
-                    idempotency_key=idempotency_key,
-                    status=DailyEntry.Status.DRAFT,
-                    notes=notes,
-                )
-
-                pump_reading_ids = []
-                tank_reading_ids = []
-
-                for item in pump_inputs:
-                    reading = PumpReading.objects.create(
-                        daily_entry=entry,
-                        pump=item["pump"],
-                        closing_reading=item["closing_reading"],
-                    )
-                    pump_reading_ids.append(reading.id)
-
-                for item in tank_inputs:
-                    reading = TankReading.objects.create(
-                        daily_entry=entry,
-                        tank=item["tank"],
-                        closing_reading=item["closing_reading"],
-                    )
-                    tank_reading_ids.append(reading.id)
-
-                for item in transaction_inputs:
-                    FinancialTransaction.objects.create(
-                        daily_entry=entry,
-                        **item,
-                    )
-
-        except IntegrityError:
-            if idempotency_key:
-                existing = DailyEntry.objects.filter(
-                    station=station,
-                    idempotency_key=idempotency_key,
-                ).first()
-
-                if existing:
-                    return self.entry_response(existing, replayed=True)
-
-            raise
-
-        return Response({
-            "id": entry.id,
-            "entry_date": entry.entry_date,
-            "status": entry.status,
-            "notes": entry.notes,
-            "pump_reading_ids": pump_reading_ids,
-            "tank_reading_ids": tank_reading_ids,
-            "replayed": False,
-        }, status=status.HTTP_201_CREATED)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
     @staticmethod
     def entry_response(entry, replayed=False):
@@ -329,14 +312,15 @@ def schedule_evidence_file_deletion(evidence_rows):
 
 class DailyEntryDetailView(APIView):
     """Retrieve, update, or explicitly discard a manager-owned draft."""
-    permission_classes = [IsManager]
+    permission_classes = [IsAuthenticated]
 
     def get_entry(self, request, entry_id):
-        entry = DailyEntry.objects.filter(
-            id=entry_id,
-            station=request.user.station,
-            manager=request.user,
-        ).first()
+        if not station_for(request.user, request=request).id or request.user.role not in (User.Role.OWNER, User.Role.MANAGER):
+            raise Http404
+        entries = DailyEntry.objects.filter(id=entry_id, station=station_for(request.user, request=request))
+        if request.user.role == User.Role.MANAGER:
+            entries = entries.filter(manager=request.user)
+        entry = entries.first()
         if entry is None:
             raise Http404("Daily entry not found.")
         return entry
@@ -347,10 +331,25 @@ class DailyEntryDetailView(APIView):
 
     @staticmethod
     def entry_detail(entry):
+        stored_result = None
+        if hasattr(entry, 'result'):
+            official = DailyEntry.objects.filter(pk=entry.pk, pk__in=official_daily_entry_ids(entry.station)).exists()
+            stored_result = {
+                'is_current': official and entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE,
+                'calculation_status': entry.calculation_status,
+                'calculation_reason': entry.calculation_reason,
+                'values': DailyResultSerializer(entry.result).data,
+            }
         return {
             "id": entry.id,
             "entry_date": entry.entry_date,
             "status": entry.status,
+            "calculation_status": entry.calculation_status,
+            "calculation_reason": entry.calculation_reason,
+            "manager": entry.manager_id,
+            "created_at": entry.created_at,
+            "submitted_at": entry.submitted_at,
+            "calculation_record": stored_result,
             "notes": entry.notes,
             "pump_readings": [
                 {
@@ -360,6 +359,7 @@ class DailyEntryDetailView(APIView):
                     "product_type": reading.pump.product_type,
                     "closing_reading": str(reading.closing_reading),
                     "evidence_count": reading.evidence_photos.count(),
+                    "evidence": [{'id': photo.id, 'image_url': f'/api/evidence/pump/{photo.id}/image/', 'uploaded_by': photo.uploaded_by_id, 'uploaded_at': photo.uploaded_at} for photo in reading.evidence_photos.all()],
                 }
                 for reading in entry.pump_readings.select_related("pump").order_by("id")
             ],
@@ -371,6 +371,7 @@ class DailyEntryDetailView(APIView):
                     "product_type": reading.tank.product_type,
                     "closing_reading": str(reading.closing_reading),
                     "evidence_count": reading.evidence_photos.count(),
+                    "evidence": [{'id': photo.id, 'image_url': f'/api/evidence/tank/{photo.id}/image/', 'uploaded_by': photo.uploaded_by_id, 'uploaded_at': photo.uploaded_at} for photo in reading.evidence_photos.all()],
                 }
                 for reading in entry.tank_readings.select_related("tank").order_by("id")
             ],
@@ -387,100 +388,10 @@ class DailyEntryDetailView(APIView):
         }
 
     def patch(self, request, entry_id):
-        with transaction.atomic():
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-                status=DailyEntry.Status.DRAFT,
-            ).first()
-            if entry is None:
-                raise Http404("Editable draft not found.")
-
-            serializer = DailyEntrySerializer(data=request.data, partial=True)
-            serializer.is_valid(raise_exception=True)
-            data = serializer.validated_data
-
-            pump_inputs = data.pop("pump_readings", None)
-            tank_inputs = data.pop("tank_readings", None)
-            transaction_inputs = data.pop("financial_transactions", None)
-
-            if "entry_date" in data:
-                entry.entry_date = data["entry_date"]
-            if "notes" in data:
-                entry.notes = data["notes"]
-            entry.save(update_fields=["entry_date", "notes"])
-
-            if pump_inputs is not None:
-                pump_ids = [item["pump"].id for item in pump_inputs]
-                if Pump.objects.filter(
-                    id__in=pump_ids, station=request.user.station, active=True
-                ).count() != len(set(pump_ids)):
-                    raise ValidationError({"pump_readings": "One or more pumps are invalid for this station."})
-                existing = {row.pump_id: row for row in entry.pump_readings.select_related("pump")}
-                incoming_ids = set(pump_ids)
-                removed_readings = entry.pump_readings.exclude(pump_id__in=incoming_ids)
-                removed_evidence = [evidence for reading in removed_readings for evidence in reading.evidence_photos.all()]
-                schedule_evidence_file_deletion(removed_evidence)
-                removed_readings.delete()
-                for item in pump_inputs:
-                    pump_id = item["pump"].id
-                    row = existing.get(pump_id)
-                    if row:
-                        row.closing_reading = item["closing_reading"]
-                        row.save(update_fields=["closing_reading"])
-                    else:
-                        PumpReading.objects.create(daily_entry=entry, **item)
-
-            if tank_inputs is not None:
-                tank_ids = [item["tank"].id for item in tank_inputs]
-                if Tank.objects.filter(
-                    id__in=tank_ids, station=request.user.station, active=True
-                ).count() != len(set(tank_ids)):
-                    raise ValidationError({"tank_readings": "One or more tanks are invalid for this station."})
-                existing = {row.tank_id: row for row in entry.tank_readings.select_related("tank")}
-                incoming_ids = set(tank_ids)
-                removed_readings = entry.tank_readings.exclude(tank_id__in=incoming_ids)
-                removed_evidence = [evidence for reading in removed_readings for evidence in reading.evidence_photos.all()]
-                schedule_evidence_file_deletion(removed_evidence)
-                removed_readings.delete()
-                for item in tank_inputs:
-                    tank_id = item["tank"].id
-                    row = existing.get(tank_id)
-                    if row:
-                        row.closing_reading = item["closing_reading"]
-                        row.save(update_fields=["closing_reading"])
-                    else:
-                        TankReading.objects.create(daily_entry=entry, **item)
-
-            if transaction_inputs is not None:
-                entry.financial_transactions.all().delete()
-                FinancialTransaction.objects.bulk_create([
-                    FinancialTransaction(daily_entry=entry, **item)
-                    for item in transaction_inputs
-                ])
-
-        return Response(self.entry_detail(entry))
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
     def delete(self, request, entry_id):
-        with transaction.atomic():
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-            ).first()
-            if entry is None:
-                raise Http404("Daily entry not found.")
-            if entry.status != DailyEntry.Status.DRAFT:
-                raise ValidationError("Only a draft can be discarded.")
-            evidence_rows = list(PumpReadingEvidence.objects.filter(
-                pump_reading__daily_entry=entry
-            )) + list(TankReadingEvidence.objects.filter(
-                tank_reading__daily_entry=entry
-            ))
-            schedule_evidence_file_deletion(evidence_rows)
-            entry.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 class EvidenceUploadBaseView(APIView):
@@ -493,38 +404,7 @@ class EvidenceUploadBaseView(APIView):
     input_serializer_class = None
 
     def post(self, request, reading_id):
-        serializer = self.input_serializer_class(data={
-            "images": request.FILES.getlist("images")
-        })
-        serializer.is_valid(raise_exception=True)
-
-        reading = self.reading_model.objects.select_related(
-            "daily_entry"
-        ).filter(
-            id=reading_id,
-            daily_entry__station=request.user.station,
-            daily_entry__manager=request.user,
-            daily_entry__status=DailyEntry.Status.DRAFT,
-        ).first()
-
-        if reading is None:
-            raise Http404("Draft reading not found.")
-
-        evidence_rows = [
-            self.evidence_model(
-                **{self.reading_relation: reading},
-                image=image,
-                uploaded_by=request.user,
-            )
-            for image in serializer.validated_data["images"]
-        ]
-
-        self.evidence_model.objects.bulk_create(evidence_rows)
-
-        return Response({
-            "message": "Evidence uploaded successfully.",
-            "uploaded_count": len(evidence_rows),
-        }, status=status.HTTP_201_CREATED)
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 class PumpEvidenceUploadView(EvidenceUploadBaseView):
@@ -540,44 +420,37 @@ class TankEvidenceUploadView(EvidenceUploadBaseView):
     reading_relation = "tank_reading"
     input_serializer_class = EvidenceUploadSerializer
 
+def calculate_submitted_entry(entry):
+    try:
+        with transaction.atomic():
+            from ..models import StageRevision
+            if StageRevision.objects.filter(day__station=entry.station, day__trading_date__lte=entry.entry_date, status='submitted').exists():
+                raise ValueError('Legacy calculation cannot cross into two-stage trading history; historical reconciliation is unavailable.')
+            if DailyResult.objects.filter(daily_entry=entry).exists():
+                raise ValueError('An existing result requires historical review before recalculation.')
+            simulation = simulate_daily_entry(entry)
+            save_daily_result(entry, simulation)
+        entry.calculation_status = DailyEntry.CalculationStatus.AVAILABLE
+        entry.calculation_reason = ''
+    except Exception as exc:
+        logger.exception('Calculation unavailable for submitted entry %s', entry.id)
+        entry.calculation_status = DailyEntry.CalculationStatus.UNAVAILABLE
+        entry.calculation_reason = str(exc) if isinstance(exc, ValueError) else 'Calculation could not be completed. Retry or investigate.'
+    entry.save(update_fields=['calculation_status', 'calculation_reason'])
+
+
 class FinaliseDailyEntryView(APIView):
     permission_classes = [IsManager]
 
     def post(self, request, entry_id):
-        with transaction.atomic():
-            entry = DailyEntry.objects.select_for_update().filter(
-                id=entry_id,
-                station=request.user.station,
-                manager=request.user,
-            ).first()
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
-            if entry is None:
-                raise Http404("Daily entry not found.")
 
-            if entry.status == DailyEntry.Status.SUBMITTED:
-                return Response({
-                    "id": entry.id,
-                    "status": entry.status,
-                    "message": "This entry has already been submitted.",
-                })
+class RetryCalculationView(APIView):
+    permission_classes = [IsAuthenticated]
 
-            try:
-                simulation = simulate_daily_entry(entry)
-                save_daily_result(entry, simulation)
-            except ValueError as exc:
-                raise APIException(
-                    f"Reconciliation calculation failed: {exc}"
-                ) from exc
-
-            entry.status = DailyEntry.Status.SUBMITTED
-            entry.submitted_at = timezone.now()
-            entry.save(update_fields=["status", "submitted_at"])
-
-        return Response({
-            "id": entry.id,
-            "status": entry.status,
-            "message": "Daily entry submitted successfully.",
-        })
+    def post(self, request, entry_id):
+        return Response({'detail': 'Legacy daily submission writes are disabled. Use /api/trading-days/{date}/{stage}/draft/ and the two-stage submission endpoints.'}, status=status.HTTP_410_GONE)
 
 
 
@@ -585,7 +458,7 @@ class EvidenceImageView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_type, evidence_id):
-        if not request.user.station_id:
+        if not station_for(request.user, request=request).id:
             raise Http404("Evidence not found.")
 
         if evidence_type == "pump":
@@ -593,7 +466,7 @@ class EvidenceImageView(APIView):
                 "pump_reading__daily_entry"
             ).filter(
                 id=evidence_id,
-                pump_reading__daily_entry__station=request.user.station,
+                pump_reading__daily_entry__station=station_for(request.user, request=request),
             ).first()
 
             entry = evidence.pump_reading.daily_entry if evidence else None
@@ -603,7 +476,7 @@ class EvidenceImageView(APIView):
                 "tank_reading__daily_entry"
             ).filter(
                 id=evidence_id,
-                tank_reading__daily_entry__station=request.user.station,
+                tank_reading__daily_entry__station=station_for(request.user, request=request),
             ).first()
 
             entry = evidence.tank_reading.daily_entry if evidence else None
@@ -618,8 +491,7 @@ class EvidenceImageView(APIView):
             if entry.manager_id != request.user.id:
                 raise Http404("Evidence not found.")
         elif request.user.role == User.Role.OWNER:
-            if entry.status != DailyEntry.Status.SUBMITTED:
-                raise Http404("Evidence not found.")
+            pass
         else:
             raise Http404("Evidence not found.")
 
@@ -629,20 +501,10 @@ class EvidenceImageView(APIView):
 
 
 def parse_report_date(value, field_name):
-    try:
-        parsed_date = parse_date(value)
-    except ValueError:
-        parsed_date = None
-
-    if parsed_date is None:
-        raise ValidationError({
-            field_name: "Use a valid date in YYYY-MM-DD format."
-        })
-
-    return parsed_date
+    return query_date(value, field_name)
 
 
-def apply_report_date_filters(queryset, query_params):
+def report_date_bounds(query_params):
     selected_date_value = query_params.get("date")
     start_value = query_params.get("start_date")
     end_value = query_params.get("end_date")
@@ -656,9 +518,7 @@ def apply_report_date_filters(queryset, query_params):
         selected_date = parse_report_date(
             selected_date_value, "date"
         )
-        return queryset.filter(
-            daily_entry__entry_date=selected_date
-        )
+        return selected_date, selected_date
 
     start_date = (
         parse_report_date(start_value, "start_date")
@@ -674,16 +534,15 @@ def apply_report_date_filters(queryset, query_params):
             "start_date": "Start date cannot be after end date."
         })
 
+    return start_date, end_date
+
+
+def apply_report_date_filters(queryset, query_params, date_field='daily_entry__entry_date'):
+    start_date, end_date = report_date_bounds(query_params)
     if start_date:
-        queryset = queryset.filter(
-            daily_entry__entry_date__gte=start_date
-        )
-
+        queryset = queryset.filter(**{date_field + '__gte': start_date})
     if end_date:
-        queryset = queryset.filter(
-            daily_entry__entry_date__lte=end_date
-        )
-
+        queryset = queryset.filter(**{date_field + '__lte': end_date})
     return queryset
 
 
@@ -701,7 +560,58 @@ REPORT_METRICS = (
 )
 
 
-def aggregate_daily_results(results, group_by):
+def report_completeness(entries, start_date, end_date):
+    """Describe official facts, including cases excluded from totals.
+
+    Missing dates are calendar dates with no submission, not a claim that the
+    station was scheduled to trade; no trading calendar has been confirmed.
+    """
+    entries = list(entries)
+    missing_calculations = []
+    for entry in entries:
+        has_result = hasattr(entry, 'result')
+        if entry.calculation_status != DailyEntry.CalculationStatus.AVAILABLE or not has_result:
+            missing_calculations.append({
+                'entry_id': entry.id,
+                'date': entry.entry_date.isoformat(),
+                'status': entry.calculation_status if entry.calculation_status != DailyEntry.CalculationStatus.AVAILABLE else 'unavailable',
+                'reason': entry.calculation_reason or ('Calculation pending.' if entry.calculation_status == DailyEntry.CalculationStatus.PENDING else 'No saved calculation is available.'),
+                **({'stage_revisions': entry.stage_revisions} if hasattr(entry, 'stage_revisions') else {}),
+            })
+    missing_count, missing_dates, truncated = None, None, False
+    if start_date is not None and end_date is not None:
+        submitted_dates = {entry.entry_date for entry in entries}
+        missing_count = (end_date - start_date).days + 1 - len(submitted_dates)
+        missing_dates = []
+        for day in inclusive_dates(start_date, end_date):
+            if len(missing_dates) >= min(missing_count, 366):
+                break
+            if day not in submitted_dates:
+                missing_dates.append(day.isoformat())
+        truncated = missing_count > len(missing_dates)
+    complete = False if missing_calculations or missing_count else (True if missing_count == 0 else None)
+    return {
+        'submitted_trading_days': len(entries),
+        'available_calculation_days': len(entries) - len(missing_calculations),
+        'unavailable_calculation_days': len(missing_calculations),
+        'unavailable_calculations': missing_calculations,
+        'calendar_dates_without_submissions_count': missing_count,
+        'calendar_dates_without_submissions': missing_dates,
+        'missing_dates_truncated': truncated,
+        'missing_submission_scope': 'calendar_dates_not_confirmed_trading_days' if missing_count is not None else 'unknown_unbounded_range',
+        'totals_complete': complete,
+    }
+
+
+def period_for(day, group_by):
+    if group_by == 'day':
+        return day.isoformat()
+    if group_by == 'month':
+        return day.strftime('%Y-%m')
+    return str(day.year)
+
+
+def aggregate_daily_results(results, group_by, entries, start_date, end_date):
     """
     Sum saved DailyResult values by day, month or year.
 
@@ -721,12 +631,7 @@ def aggregate_daily_results(results, group_by):
     for result in results:
         entry_date = result.daily_entry.entry_date
 
-        if group_by == "day":
-            period = entry_date.isoformat()
-        elif group_by == "month":
-            period = entry_date.strftime("%Y-%m")
-        else:
-            period = str(entry_date.year)
+        period = period_for(entry_date, group_by)
 
         summary = grouped[period]
         summary["entry_count"] += 1
@@ -736,34 +641,36 @@ def aggregate_daily_results(results, group_by):
                 getattr(result, metric) or Decimal("0.00")
             )
 
-    return [
-        {
-            "period": period,
-            "entry_count": values["entry_count"],
-            **{
-                metric: f"{values[metric]:.2f}"
-                for metric in REPORT_METRICS
-            },
-        }
-        for period, values in sorted(
-            grouped.items(),
-            reverse=True,
-        )
-    ]
+    entries_by_period = defaultdict(list)
+    for entry in entries:
+        period = period_for(entry.entry_date, group_by)
+        entries_by_period[period].append(entry)
+        grouped[period]  # Include periods with unavailable calculations only.
+    response = []
+    for period, values in sorted(grouped.items(), reverse=True):
+        lower, upper = None, None
+        if start_date is not None and end_date is not None:
+            if group_by == 'day':
+                lower = upper = date.fromisoformat(period)
+            elif group_by == 'month':
+                year, month = map(int, period.split('-'))
+                lower, upper = date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+            else:
+                lower, upper = date(int(period), 1, 1), date(int(period), 12, 31)
+            lower, upper = max(lower, start_date), min(upper, end_date)
+        response.append({
+            'period': period,
+            'entry_count': values['entry_count'],
+            **{metric: f"{values[metric]:.2f}" if values['entry_count'] else None for metric in REPORT_METRICS},
+            'completeness': report_completeness(entries_by_period[period], lower, upper),
+        })
+    return response
 
 
 class DailyResultListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id:
-            if request.query_params.get("group_by"):
-                return Response({
-                    "group_by": request.query_params.get("group_by"),
-                    "results": [],
-                })
-            return Response([])
-
         group_by = request.query_params.get("group_by")
 
         if group_by and group_by not in {"day", "month", "year"}:
@@ -771,67 +678,54 @@ class DailyResultListView(APIView):
                 "group_by": "Choose day, month or year."
             })
 
-        official_entry_ids = official_daily_entry_ids(
-            request.user.station
-        )
-
-        results = DailyResult.objects.filter(
-            daily_entry__station=request.user.station,
-            daily_entry_id__in=official_entry_ids,
-        ).select_related(
-            "daily_entry"
-        ).order_by(
-            "-daily_entry__entry_date",
-            "-daily_entry__created_at",
-        )
-
-        results = apply_report_date_filters(
-            results,
-            request.query_params,
-        )
+        start_date, end_date = report_date_bounds(request.query_params)
+        if not station_for(request.user, request=request).id:
+            return Response({'group_by': group_by, 'results': [], 'completeness': None})
+        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
+        results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result')]
+        completeness = report_completeness(entries, start_date, end_date)
 
         if group_by:
             return Response({
                 "group_by": group_by,
-                "results": aggregate_daily_results(results, group_by),
+                "results": aggregate_daily_results(results, group_by, entries, start_date, end_date),
+                "completeness": completeness,
             })
 
-        return Response(
-            DailyResultSerializer(results, many=True).data
-        )
+        return Response({'results': DailyResultSerializer(results, many=True).data, 'completeness': completeness})
+
+
+def official_report_entries(station, query_params):
+    # One joined query gives entry status, official selection and result from
+    # the same database snapshot, including concurrent invalidations.
+    entries = DailyEntry.objects.filter(pk__in=official_daily_entry_ids(station), station=station).select_related('result')
+    entries = apply_report_date_filters(entries, query_params, date_field='entry_date')
+    legacy = list(entries.order_by('-entry_date', '-created_at', '-id'))
+    from types import SimpleNamespace
+    from ..services.stages import official_revisions
+    stages = official_revisions(station, include_unreviewed=True).select_related('day')
+    stages = apply_report_date_filters(stages, query_params, date_field='day__trading_date')
+    stage_by_date = {}
+    for stage in stages:
+        stage_by_date.setdefault(stage.day.trading_date, []).append(stage)
+    # Any stage replaces the legacy result for its date: its facts cannot be
+    # mixed with the old combined calculation as though it were current.
+    legacy_dates = {entry.entry_date for entry in legacy}
+    legacy = [entry for entry in legacy if entry.entry_date not in stage_by_date]
+    for day, revisions in stage_by_date.items():
+        reasons = '; '.join(f'{r.stage}: {r.calculation_reason}' + ('; historical equipment review required' if r.needs_equipment_review else '') + ('; legacy lineage unresolved' if r.needs_legacy_review or (day in legacy_dates and not r.legacy_entry_id) else '') for r in revisions)
+        legacy.append(SimpleNamespace(id=None, entry_date=day, calculation_status='unavailable', calculation_reason=reasons, stage_revisions={r.stage: r.pk for r in revisions}))
+    return sorted(legacy, key=lambda item: item.entry_date, reverse=True)
 
 
 class DiscrepancyReportView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not request.user.station_id:
-            return Response([])
-
-        official_entry_ids = official_daily_entry_ids(
-            request.user.station
-        )
-
-        results = DailyResult.objects.filter(
-            daily_entry__station=request.user.station,
-            daily_entry_id__in=official_entry_ids,
-        ).filter(
-            Q(physical_difference__gt=0)
-            | Q(physical_difference__lt=0)
-            | Q(financial_difference__gt=0)
-            | Q(financial_difference__lt=0)
-        ).select_related(
-            "daily_entry"
-        ).order_by(
-            "-daily_entry__entry_date",
-            "-daily_entry__created_at",
-        )
-
-        results = apply_report_date_filters(
-            results,
-            request.query_params,
-        )
-
-        return Response(
-            DailyResultSerializer(results, many=True).data
-        )
+        start_date, end_date = report_date_bounds(request.query_params)
+        if not station_for(request.user, request=request).id:
+            return Response({'results': [], 'completeness': None})
+        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
+        results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result') and (entry.result.physical_difference != 0 or entry.result.financial_difference != 0)]
+        return Response({'results': DailyResultSerializer(results, many=True).data,
+                         'completeness': report_completeness(entries, start_date, end_date)})

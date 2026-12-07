@@ -19,6 +19,7 @@ from daily_ops.models import (
     User,
 )
 from daily_ops.services.calculations import (
+    MissingOpeningError,
     calculate_actual_sales,
     calculate_expected_revenue,
     calculate_expected_sales_volume,
@@ -86,7 +87,7 @@ class CalculationTests(TestCase):
 
         self.assertEqual(result, Decimal("250.00"))
 
-    def test_returns_zero_when_no_previous_pump_reading_exists(self):
+    def test_rejects_missing_previous_pump_reading(self):
         entry = DailyEntry.objects.create(
             station=self.station,
             manager=self.manager,
@@ -98,9 +99,8 @@ class CalculationTests(TestCase):
             closing_reading=Decimal("52680.50"),
         )
 
-        result = calculate_pump_volume(reading)
-
-        self.assertEqual(result, Decimal("0"))
+        with self.assertRaises(MissingOpeningError):
+            calculate_pump_volume(reading)
 
     def test_draft_pump_reading_is_not_used_as_previous_baseline(self):
         draft_entry = DailyEntry.objects.create(
@@ -125,7 +125,8 @@ class CalculationTests(TestCase):
             closing_reading=Decimal("52680.50"),
         )
 
-        self.assertEqual(calculate_pump_volume(current_reading), Decimal("0.00"))
+        with self.assertRaises(MissingOpeningError):
+            calculate_pump_volume(current_reading)
 
     def test_calculates_tank_movement_with_delivery(self):
         previous_entry = DailyEntry.objects.create(

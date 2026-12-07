@@ -1,0 +1,111 @@
+"""Evaluate station-scoped conditions and enqueue deduplicated notifications."""
+from decimal import Decimal
+from django.db import transaction
+from django.utils import timezone
+from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObligation, OperationalAlert, NotificationRecipient, NotificationOutbox, Station
+from .access import lock_station_for_actor
+from .stages import official_revisions
+from .stage_deadlines import submission_deadline
+
+
+def detected_conditions(station, day):
+    from ..api.banking import reconciliation
+    from ..api.financial import pending_reviews
+    found = {}
+    evaluated = {'missing_submission', 'calculation_failure', 'correction_review'}
+    def add(kind, subject='', **details):
+        found[(kind, str(subject))] = details
+    official={r.stage:r for r in official_revisions(station, include_unreviewed=True).filter(day__trading_date=day)}
+    for stage in ('operational','financial'):
+        revision=official.get(stage)
+        if timezone.now() > submission_deadline(day) and (not revision or revision.needs_equipment_review or revision.needs_legacy_review):
+            add('missing_submission',stage,stage=stage)
+    for item in RecalculationObligation.objects.filter(station=station,trading_date=day,status__in=['failed','incomplete','partial','pending','unavailable']):
+        add('calculation_failure',item.stage,status=item.status,reason=item.reason)
+    op, fin = official.get('operational'), official.get('financial')
+    if fin and not fin.needs_equipment_review and not fin.needs_legacy_review:
+        evaluated.add('financial_ambiguity')
+        if fin.financial_facts.filter(lineage_ambiguous=True, financial_effect='included').exists():
+            add('financial_ambiguity','',revision_id=fin.id)
+    physical=PhysicalCalculation.objects.filter(station=station,trading_date=day,current=True,revision=op).first() if op and not op.needs_equipment_review and not op.needs_legacy_review else None
+    physical_kinds={'raw_physical','adjusted_physical','stock_movement','delivery','low_inventory'}
+    if physical:
+        payload=physical.payload
+        if physical.status == 'available':
+            evaluated.update(physical_kinds - {'low_inventory'})
+            if all(t.get('low_stock') is not None for t in payload.get('tank_groups',[])):
+                evaluated.add('low_inventory')
+        for tank in payload.get('tank_groups',[]):
+            subject=tank.get('tank')
+            if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),tolerance=tank.get('physical_tolerance'))
+            if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
+            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])): add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'))
+            if tank.get('low_stock') is True: add('low_inventory',subject,result_id=physical.id,tank=subject,product=tank.get('product'),closing=tank.get('closing'),threshold=tank.get('low_stock_threshold'))
+        for nozzle in payload.get('nozzles',[]):
+            if any('negative' in str(reason).lower() for reason in nozzle.get('reasons',[])):
+                add('stock_movement',f"nozzle:{nozzle.get('nozzle')}",result_id=physical.id,nozzle=nozzle.get('nozzle'))
+        for item in payload.get('deliveries',[]):
+            if item.get('discrepancy') is True or item.get('attribution_valid') is False:
+                add('delivery',item.get('id'),result_id=physical.id,delivery=item.get('id'))
+    financial=FinancialCalculation.objects.filter(station=station,trading_date=day,current=True,financial_revision=fin,operational_revision=op,physical_calculation=physical).first() if fin and not fin.needs_equipment_review and not fin.needs_legacy_review else None
+    if financial:
+        if financial.status == 'available': evaluated.update({'expected_financial','pump_financial','cash','financial_ambiguity'})
+        for product in financial.payload.get('products',[]):
+            subject=product.get('product','')
+            if product.get('expected_within_tolerance') is False: add('expected_financial',subject,result_id=financial.id,product=subject,difference=product.get('expected_shortage'),tolerance=product.get('financial_tolerance'))
+            if product.get('pump_within_tolerance') is False: add('pump_financial',subject,result_id=financial.id,product=subject,difference=product.get('pump_shortage'),tolerance=product.get('financial_tolerance'))
+        cash=financial.payload.get('cash',{}).get('cash_discrepancy')
+        if cash is not None and Decimal(str(cash)) != 0: add('cash','',result_id=financial.id,difference=cash)
+    for review in pending_reviews(station,day):
+        add('correction_review',review['id'],review_id=review['id'])
+    bank,_=reconciliation(station,day)
+    if bank['expected_deposit'] is not None and bank['discrepancy'] is not None:
+        evaluated.add('banking')
+        if Decimal(bank['discrepancy']) != 0: add('banking','',status=bank['status'],difference=bank['discrepancy'])
+    return found, evaluated
+
+
+@transaction.atomic
+def refresh_day(station, day, actor):
+    station = lock_station_for_actor(station, actor, allow_supervisor=True)
+    return _refresh_day(station, day)
+
+
+@transaction.atomic
+def refresh_day_for_system(station, day):
+    """Operator job or post-commit processing of an authorised station mutation."""
+    station = Station.objects.select_for_update(no_key=True).get(pk=station.pk)
+    return _refresh_day(station, day)
+
+
+def _refresh_day(station, day):
+    found,evaluated=detected_conditions(station,day)
+    existing={(a.kind,a.subject):a for a in OperationalAlert.objects.filter(station=station,trading_date=day)}
+    recipients=list(NotificationRecipient.objects.filter(station=station,active=True))
+    for key,details in found.items():
+        alert=existing.get(key)
+        if alert is None:
+            alert=OperationalAlert.objects.create(station=station,trading_date=day,kind=key[0],subject=key[1],details=details)
+        elif not alert.active:
+            alert.active=True; alert.generation+=1; alert.review_status='unreviewed'; alert.details=details
+            alert.save(update_fields=['active','generation','review_status','details','updated_at'])
+        elif alert.details != details:
+            alert.details=details; alert.save(update_fields=['details','updated_at'])
+        for recipient in recipients:
+            NotificationOutbox.objects.get_or_create(alert=alert,recipient=recipient,generation=alert.generation)
+    for key,alert in existing.items():
+        if key not in found and key[0] in evaluated and alert.active:
+            alert.active=False; alert.save(update_fields=['active','updated_at'])
+    return OperationalAlert.objects.filter(station=station,trading_date=day)
+
+
+def schedule_refresh(station_id, day):
+    """Attempt post-commit detection without making fact capture depend on alerts."""
+    def run():
+        import logging
+        try:
+            station=Station.objects.get(pk=station_id)
+            refresh_day_for_system(station, day)
+        except Exception:
+            logging.getLogger(__name__).exception('Alert evaluation failed for station %s date %s',station_id,day)
+    transaction.on_commit(run)

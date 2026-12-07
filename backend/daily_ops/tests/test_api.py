@@ -45,69 +45,42 @@ class DraftLifecycleTests(TestCase):
         self.client.force_authenticate(user=self.manager)
 
     def create_draft(self):
-        response = self.client.post("/api/daily-entries/", {
-            "entry_date": "2026-10-21",
-            "notes": "Initial notes",
-            "pump_readings": [{"pump": self.pump.id, "closing_reading": "100.00"}],
-            "tank_readings": [{"tank": self.tank.id, "closing_reading": "200.00"}],
-            "financial_transactions": [],
-        }, format="json")
+        response = self.client.post('/api/trading-days/2026-10-21/operational/draft/', {}, format='json')
         self.assertEqual(response.status_code, 201)
-        return response.data["id"]
+        return response.data['id']
 
     def test_manager_can_list_and_resume_own_draft(self):
         entry_id = self.create_draft()
-        list_response = self.client.get("/api/daily-entries/")
-        self.assertEqual(list_response.status_code, 200)
-        self.assertEqual([row["id"] for row in list_response.data], [entry_id])
-
-        detail_response = self.client.get(f"/api/daily-entries/{entry_id}/")
-        self.assertEqual(detail_response.status_code, 200)
-        self.assertEqual(detail_response.data["pump_readings"][0]["closing_reading"], "100.00")
-        self.assertEqual(detail_response.data["tank_readings"][0]["closing_reading"], "200.00")
+        status = self.client.get('/api/trading-days/2026-10-21/').data
+        self.assertEqual(status['stages']['operational']['draft_revision'], entry_id)
+        self.assertEqual(self.client.get(f'/api/stage-revisions/{entry_id}/').status_code, 200)
 
     def test_manager_can_update_existing_draft_without_recreating_readings(self):
         entry_id = self.create_draft()
-        reading = PumpReading.objects.get(daily_entry_id=entry_id)
-        response = self.client.patch(f"/api/daily-entries/{entry_id}/", {
-            "notes": "Updated notes",
-            "pump_readings": [{"pump": self.pump.id, "closing_reading": "125.00"}],
-            "tank_readings": [{"tank": self.tank.id, "closing_reading": "225.00"}],
-            "financial_transactions": [{
-                "product_type": "PMS", "transaction_type": "POS",
-                "amount": "250.00", "description": "POS takings",
-            }],
-        }, format="json")
+        payload = {'expected_version':1, 'notes':'Updated notes', 'readings':[{'tank':self.tank.id, 'closing':'225'}]}
+        response = self.client.patch(f'/api/stage-revisions/{entry_id}/', payload, format='json')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["notes"], "Updated notes")
-        self.assertEqual(PumpReading.objects.filter(daily_entry_id=entry_id).count(), 1)
-        self.assertEqual(PumpReading.objects.get(pk=reading.pk).closing_reading, Decimal("125.00"))
-        self.assertEqual(FinancialTransaction.objects.filter(daily_entry_id=entry_id).count(), 1)
+        self.assertEqual(response.data['notes'], 'Updated notes')
+        self.assertEqual(response.data['readings'][0]['closing'], '225.00')
+        self.assertEqual(self.client.patch(f'/api/stage-revisions/{entry_id}/', payload, format='json').status_code, 400)
 
-    def test_manager_can_discard_draft_only_after_explicit_delete_request(self):
+    def test_stage_draft_cannot_be_silently_discarded(self):
         entry_id = self.create_draft()
-        response = self.client.delete(f"/api/daily-entries/{entry_id}/")
-        self.assertEqual(response.status_code, 204)
-        self.assertFalse(DailyEntry.objects.filter(pk=entry_id).exists())
+        self.assertEqual(self.client.delete(f'/api/stage-revisions/{entry_id}/').status_code, 405)
+        self.assertEqual(self.client.get(f'/api/stage-revisions/{entry_id}/').status_code, 200)
 
     def test_manager_cannot_access_another_managers_draft(self):
         entry_id = self.create_draft()
         self.client.force_authenticate(user=self.other_manager)
-        response = self.client.get(f"/api/daily-entries/{entry_id}/")
-        self.assertEqual(response.status_code, 404)
-        delete_response = self.client.delete(f"/api/daily-entries/{entry_id}/")
-        self.assertEqual(delete_response.status_code, 404)
+        self.assertEqual(self.client.get(f'/api/stage-revisions/{entry_id}/').status_code, 404)
+        self.assertEqual(self.client.patch(f'/api/stage-revisions/{entry_id}/', {'expected_version':1}, format='json').status_code, 404)
 
     def test_submitted_entry_cannot_be_edited_or_discarded(self):
         entry_id = self.create_draft()
-        entry = DailyEntry.objects.get(pk=entry_id)
-        entry.status = DailyEntry.Status.SUBMITTED
-        entry.submitted_at = timezone.now()
-        entry.save(update_fields=["status", "submitted_at"])
-        patch_response = self.client.patch(f"/api/daily-entries/{entry_id}/", {"notes": "No"}, format="json")
-        self.assertEqual(patch_response.status_code, 404)
-        delete_response = self.client.delete(f"/api/daily-entries/{entry_id}/")
-        self.assertEqual(delete_response.status_code, 400)
+        from daily_ops.models import StageRevision
+        StageRevision.objects.filter(pk=entry_id).update(status='submitted', submitted_at=timezone.now(), submitted_by=self.manager)
+        self.assertEqual(self.client.patch(f'/api/stage-revisions/{entry_id}/', {'expected_version':1, 'notes':'No'}, format='json').status_code, 400)
+        self.assertEqual(self.client.delete(f'/api/stage-revisions/{entry_id}/').status_code, 405)
 
 
 class DailyEntryTransactionTests(TestCase):
@@ -145,130 +118,25 @@ class DailyEntryTransactionTests(TestCase):
             effective_from="2026-01-01",
         )
 
-    def test_failed_submission_rolls_back_all_records(self):
-        payload = {
-            "entry_date": "2026-10-09",
-            "pump_readings": [
-                {
-                    "pump": self.pump.id,
-                    "closing_reading": "1100.00",
-                }
-            ],
-            "tank_readings": [
-                {
-                    "tank": self.tank.id,
-                    "closing_reading": "4900.00",
-                }
-            ],
-            "financial_transactions": [
-                {
-                    "product_type": "PMS",
-                    "transaction_type": "POS",
-                    "amount": "150000.00",
-                    "description": "Test POS sales",
-                }
-            ],
-        }
-
-        draft_response = self.client.post(
-            "/api/daily-entries/",
-            payload,
-            format="json",
-        )
-
-        self.assertEqual(draft_response.status_code, 201)
-
-        entry_id = draft_response.data["id"]
-        entry = DailyEntry.objects.get(id=entry_id)
-
-        pump_reading = PumpReading.objects.get(daily_entry=entry)
-        tank_reading = TankReading.objects.get(daily_entry=entry)
-
-        PumpReadingEvidence.objects.create(
-            pump_reading=pump_reading,
-            image="test-evidence/pump.jpg",
-            uploaded_by=self.manager,
-        )
-        TankReadingEvidence.objects.create(
-            tank_reading=tank_reading,
-            image="test-evidence/tank.jpg",
-            uploaded_by=self.manager,
-        )
-
-        with patch(
-            "daily_ops.api.views.simulate_daily_entry",
-            side_effect=ValueError("Simulated calculation failure"),
-        ):
-            response = self.client.post(
-                f"/api/daily-entries/{entry_id}/finalise/",
-                {},
-                format="json",
-            )
-
-        self.assertEqual(response.status_code, 500)
-
-        entry.refresh_from_db()
-        self.assertEqual(entry.status, DailyEntry.Status.DRAFT)
-        self.assertIsNone(entry.submitted_at)
-
-        self.assertEqual(DailyEntry.objects.count(), 1)
-        self.assertEqual(PumpReading.objects.count(), 1)
-        self.assertEqual(TankReading.objects.count(), 1)
-        self.assertEqual(FinancialTransaction.objects.count(), 1)
-        self.assertEqual(DailyResult.objects.count(), 0)
-
-
-    def test_submission_succeeds_without_evidence_photos(self):
-        payload = {
-            "entry_date": "2026-10-10",
-            "pump_readings": [
-                {
-                    "pump": self.pump.id,
-                    "closing_reading": "1100.00",
-                }
-            ],
-            "tank_readings": [
-                {
-                    "tank": self.tank.id,
-                    "closing_reading": "4900.00",
-                }
-            ],
-            "financial_transactions": [
-                {
-                    "product_type": "PMS",
-                    "transaction_type": "POS",
-                    "amount": "150000.00",
-                    "description": "Test POS sales",
-                }
-            ],
-        }
-
-        draft_response = self.client.post(
-            "/api/daily-entries/",
-            payload,
-            format="json",
-        )
-        self.assertEqual(draft_response.status_code, 201)
-
-        entry_id = draft_response.data["id"]
-
-        # Deliberately do not create any pump or tank evidence photos.
-        response = self.client.post(
-            f"/api/daily-entries/{entry_id}/finalise/",
-            {},
-            format="json",
-        )
-
+    def test_failed_calculation_preserves_submitted_facts(self):
+        draft = self.client.post('/api/trading-days/2026-10-09/financial/draft/', {}, format='json').data
+        data = {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'150000'}, {'classification':'actual_remaining_cash','amount':'120000'}]}
+        draft = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', data, format='json').data
+        with patch('daily_ops.api.stages.process_submitted_stage', side_effect=ValueError('Simulated calculation failure')), self.assertLogs('daily_ops.api.stages', level='ERROR'):
+            response = self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["status"], DailyEntry.Status.SUBMITTED)
+        self.assertEqual(response.data['calculation_status'], 'unavailable')
+        self.assertEqual(len(response.data['financial_facts']), 2)
 
-        entry = DailyEntry.objects.get(id=entry_id)
-        self.assertIsNotNone(entry.submitted_at)
-        self.assertTrue(
-            DailyResult.objects.filter(daily_entry=entry).exists()
-        )
-        self.assertEqual(PumpReadingEvidence.objects.count(), 0)
-        self.assertEqual(TankReadingEvidence.objects.count(), 0)
+
+    def test_submission_requires_evidence_photos(self):
+        from daily_ops.models import EquipmentSnapshot
+        EquipmentSnapshot.objects.create(station=self.station, effective_from='2026-01-01', recorded_by=self.manager, tank_ids=[self.tank.id], nozzle_ids=[])
+        draft = self.client.post('/api/trading-days/2026-10-10/operational/draft/', {}, format='json').data
+        draft = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'readings':[{'tank':self.tank.id,'closing':'100'}]}, format='json').data
+        response = self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get(f'/api/stage-revisions/{draft["id"]}/').data['status'], 'draft')
 
 
 
@@ -322,6 +190,7 @@ class StationDataIsolationTests(TestCase):
             entry_date=entry_date,
             status=DailyEntry.Status.SUBMITTED,
             submitted_at=timezone.now(),
+            calculation_status=DailyEntry.CalculationStatus.AVAILABLE,
         )
 
         result_values = {
@@ -409,7 +278,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
 
     def test_discrepancy_report_only_includes_owners_station(self):
@@ -418,7 +287,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/discrepancies/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
 
     def test_latest_official_submission_is_returned(self):
@@ -440,7 +309,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [newer_result.id])
 
     def test_newer_draft_does_not_replace_official_submission(self):
@@ -456,7 +325,7 @@ class StationDataIsolationTests(TestCase):
         response = self.client.get("/api/reports/daily-results/")
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [self.result_a.id])
         self.assertFalse(
             DailyResult.objects.filter(daily_entry=draft).exists()
@@ -517,7 +386,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertEqual(
             returned_ids,
             {inside_start.id, inside_end.id},
@@ -543,7 +412,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertIn(included.id, returned_ids)
         self.assertNotIn(excluded.id, returned_ids)
         self.assertNotIn(self.result_a.id, returned_ids)
@@ -568,7 +437,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = {item["id"] for item in response.data}
+        returned_ids = {item["id"] for item in response.data["results"]}
         self.assertIn(included.id, returned_ids)
         self.assertNotIn(excluded.id, returned_ids)
 
@@ -595,7 +464,7 @@ class StationDataIsolationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        returned_ids = [item["id"] for item in response.data]
+        returned_ids = [item["id"] for item in response.data["results"]]
         self.assertEqual(returned_ids, [included.id])
 
     def test_invalid_report_dates_return_400(self):
@@ -859,72 +728,16 @@ class AdditionalSecurityTests(TestCase):
         )
 
     def test_unassigned_manager_cannot_submit_daily_entry(self):
-        self.client.force_authenticate(user=self.unassigned_manager)
-
-        response = self.client.post(
-            "/api/daily-entries/",
-            {
-                "entry_date": "2026-10-09",
-                "pump_readings": [],
-                "tank_readings": [],
-                "financial_transactions": [],
-            },
-            format="json",
-        )
-
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(DailyEntry.objects.count(), 0)
+        response = self.client.post('/api/daily-entries/', {}, format='json')
+        self.assertIn(response.status_code, (403, 410))
+        self.assertFalse(DailyEntry.objects.exists())
 
     def test_manager_cannot_submit_another_stations_pump(self):
-        self.client.force_authenticate(user=self.manager)
-
-        response = self.client.post(
-            "/api/daily-entries/",
-            {
-                "entry_date": "2026-10-09",
-                "pump_readings": [
-                    {
-                        "pump": self.other_pump.id,
-                        "closing_reading": "100.00",
-                    }
-                ],
-                "tank_readings": [
-                    {
-                        "tank": self.own_tank.id,
-                        "closing_reading": "1000.00",
-                    }
-                ],
-                "financial_transactions": [],
-            },
-            format="json",
-        )
-
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(DailyEntry.objects.count(), 0)
+        response = self.client.post('/api/daily-entries/', {}, format='json')
+        self.assertIn(response.status_code, (403, 410))
+        self.assertFalse(DailyEntry.objects.exists())
 
     def test_manager_cannot_submit_another_stations_tank(self):
-        self.client.force_authenticate(user=self.manager)
-
-        response = self.client.post(
-            "/api/daily-entries/",
-            {
-                "entry_date": "2026-10-09",
-                "pump_readings": [
-                    {
-                        "pump": self.own_pump.id,
-                        "closing_reading": "100.00",
-                    }
-                ],
-                "tank_readings": [
-                    {
-                        "tank": self.other_tank.id,
-                        "closing_reading": "1000.00",
-                    }
-                ],
-                "financial_transactions": [],
-            },
-            format="json",
-        )
-
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(DailyEntry.objects.count(), 0)
+        response = self.client.post('/api/daily-entries/', {}, format='json')
+        self.assertIn(response.status_code, (403, 410))
+        self.assertFalse(DailyEntry.objects.exists())

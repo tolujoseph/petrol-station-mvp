@@ -1,6 +1,8 @@
 
 from rest_framework import serializers
 
+from .business_dates import BusinessDateField
+
 from ..models import (
     DailyEntry,
     DailyResult,
@@ -183,6 +185,7 @@ class DailyResultSerializer(serializers.ModelSerializer):
 
 
 class ProductSettingsSerializer(serializers.ModelSerializer):
+    effective_from = BusinessDateField()
     class Meta:
         model = ProductSettings
         fields = [
@@ -202,6 +205,7 @@ class ProductSettingsSerializer(serializers.ModelSerializer):
 
 
 class ReconciliationSettingsSerializer(serializers.ModelSerializer):
+    effective_from = BusinessDateField()
     class Meta:
         model = ReconciliationSettings
         fields = [
