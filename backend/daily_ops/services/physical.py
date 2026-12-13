@@ -12,6 +12,7 @@ from django.http import Http404
 from django.utils import timezone
 from ..models import PhysicalCalculation, ProductReconciliationSettings, EquipmentSnapshot, TankCapacityAttestation, TankThresholdAttestation
 from .access import lock_station_for_actor
+from .calculations import calibration_volume, chargeable_pump_volume
 from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
 
@@ -79,6 +80,7 @@ def threshold_for(station, tank, day, snapshot=None):
 def calculate(revision):
     day, station = revision.day.trading_date, revision.day.station
     config = revision.equipment_resolution or revision.equipment_snapshot
+    pilot = bool(station.operational_cutover and day >= station.operational_cutover)
     reasons = []
     nozzles, pumps, tanks, products, deliveries = [], [], [], [], []
     rows = list(revision.readings.select_related('nozzle__pump', 'tank', 'mapping__tank', 'opening_source__revision__day'))
@@ -157,22 +159,28 @@ def calculate(revision):
         raw_pump = sum((p['movement'] for p in related_pumps), ZERO) if not unassigned and all(p['movement'] is not None for p in related_pumps) else None
         if raw_tank is not None and raw_tank < ZERO: why.append('Negative tank movement; investigate stock or deliveries.')
         if raw_tank is not None and consumed > raw_tank: why.append('Non-sales consumption exceeds tank movement.')
-        if raw_pump is not None and returned + through > raw_pump: why.append('Returned and pump-consumed fuel exceeds pump movement.')
+        chargeable = None
+        if raw_pump is not None:
+            try:
+                chargeable = chargeable_pump_volume(raw_pump, returned, through)
+            except ValueError as exc:
+                why.append(str(exc))
         opening_exceeded = r.opening > capacity if r.opening is not None and capacity is not None else None
         closing_exceeded = r.closing > capacity if capacity is not None else None
         if opening_exceeded: why.append('Opening stock exceeds historical tank capacity.')
         if closing_exceeded: why.append('Closing stock exceeds historical tank capacity.')
         valid = not why
         sales = raw_tank-consumed if valid else None
-        chargeable = raw_pump-returned-through if valid else None
+        chargeable = chargeable if valid else None
         raw_valid = (r.opening is not None and not r.opening_gap and not getattr(r, '_opening_invalidated', False) and not unassigned
                      and all(p['status'] == 'available' for p in related_pumps) and raw_tank is not None and raw_tank >= ZERO
                      and not capacity_invalid and not opening_exceeded and not closing_exceeded)
         raw_diff = raw_pump-raw_tank if raw_valid else None
-        calibration = sales*settings.calibration_rate if valid else None
+        calibration = calibration_volume(sales, settings.calibration_rate) if valid else None
         expected = sales+calibration if valid else None
         adjusted = expected-chargeable if valid else None
         rate = (chargeable/sales)-Decimal('1') if valid and sales != ZERO else None
+        raw_tolerance = Decimal('1') if pilot else settings.physical_tolerance if settings else None
         tanks.append({'tank': tank.id, 'product': tank.product_type, 'reading': r.id, 'opening': r.opening,
             'opening_derived': hasattr(r, '_opening_invalidated'), 'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id, 'verified_opening': r.verified_opening_id,
             'delivered': received if not invalid_deliveries else None, 'known_delivered_subtotal': received, 'closing': r.closing, 'capacity': capacity, 'capacity_known': known, 'capacity_snapshot': snapshot.id if snapshot and not attestation else None, 'capacity_attestation': attestation.id if attestation else None, 'opening_capacity_exceeded': opening_exceeded, 'closing_capacity_exceeded': closing_exceeded, 'low_stock_threshold': threshold, 'threshold_snapshot': threshold_snapshot.id if threshold_snapshot else None,
@@ -185,10 +193,10 @@ def calculate(revision):
             'non_sales_through_pumps': through, 'movement_ids': [m.id for m in ms], 'delivery_ids': [d.id for d in ds],
             'pump_ids': [p['pump'] for p in related_pumps], 'settings': settings.id if settings else None,
             'sales_related_tank_volume': sales, 'chargeable_pump_volume': chargeable, 'raw_difference': raw_diff,
-            'raw_within_tolerance': abs(raw_diff) <= settings.physical_tolerance if raw_diff is not None and settings else None,
+            'raw_within_tolerance': abs(raw_diff) <= raw_tolerance if raw_diff is not None and raw_tolerance is not None else None,
             'calibration_rate': settings.calibration_rate if settings else None,
             'calibration_tolerance': settings.calibration_tolerance if settings else None,
-            'physical_tolerance': settings.physical_tolerance if settings else None,
+            'physical_tolerance': raw_tolerance,
             'calibration_volume': calibration, 'expected_sales_volume': expected, 'adjusted_shortage': adjusted,
             'observed_calibration_rate': rate,
             'adjusted_within_tolerance': abs(rate-settings.calibration_rate) <= settings.calibration_tolerance if rate is not None else None,
@@ -198,9 +206,10 @@ def calculate(revision):
         group = [t for t in tanks if t['product'] == product]
         valid = (not reasons and all(t['status'] == 'available' for t in group)
                  and all(item['status'] == 'available' for row, item in (pair for values in by_pump.values() for pair in values) if row.nozzle.pump.product_type == product))
+        raw_available = not reasons and all(t['raw_difference'] is not None for t in group) if pilot else valid
         products.append({'product': product, 'tanks': [t['tank'] for t in group], 'status': 'available' if valid else 'unavailable',
-                         'raw_shortages': sum((-t['raw_difference'] for t in group if t['raw_difference'] < ZERO), ZERO) if valid else None,
-                         'raw_excesses': sum((t['raw_difference'] for t in group if t['raw_difference'] > ZERO), ZERO) if valid else None,
+                         'raw_shortages': sum((-t['raw_difference'] for t in group if t['raw_difference'] < ZERO), ZERO) if raw_available else None,
+                         'raw_excesses': sum((t['raw_difference'] for t in group if t['raw_difference'] > ZERO), ZERO) if raw_available else None,
                          'adjusted_shortages': sum((t['adjusted_shortage'] for t in group if t['adjusted_shortage'] > ZERO), ZERO) if valid else None,
                          'adjusted_excesses': sum((-t['adjusted_shortage'] for t in group if t['adjusted_shortage'] < ZERO), ZERO) if valid else None,
                          **{key: sum((t[key] for t in group), ZERO) if valid else None
@@ -213,6 +222,10 @@ def calculate(revision):
                       for key in ('raw_shortages', 'raw_excesses', 'adjusted_shortages', 'adjusted_excesses', 'opening', 'closing',
                                   'delivered', 'tank_movement', 'pump_movement', 'sales_related_tank_volume',
                                   'chargeable_pump_volume', 'calibration_volume', 'expected_sales_volume', 'non_sales_consumed', 'returned')}
+    if pilot:
+        for key in ('raw_shortages', 'raw_excesses'):
+            values = [product[key] for product in products]
+            station_totals[key] = sum(values, ZERO) if values and all(value is not None for value in values) else None
     return serial({'status': 'available' if complete else 'incomplete', 'totals_complete': complete, 'reasons': reasons, 'station_totals': station_totals,
                    'nozzles': nozzles, 'pumps': pumps, 'tank_groups': tanks, 'products': products, 'deliveries': deliveries,
                    'equipment_snapshot': revision.equipment_snapshot_id, 'equipment_resolution': revision.equipment_resolution_id})

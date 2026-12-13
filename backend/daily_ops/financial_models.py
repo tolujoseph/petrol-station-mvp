@@ -7,6 +7,7 @@ from django.db.models import Q
 class FinancialFieldVersion(models.Model):
     station = models.ForeignKey('daily_ops.Station', on_delete=models.PROTECT)
     key = models.UUIDField(default=uuid.uuid4)
+    effective_from = models.DateField(null=True)
     name = models.CharField(max_length=120)
     classification = models.CharField(max_length=40)
     active = models.BooleanField(default=True)
@@ -17,6 +18,7 @@ class FinancialFieldVersion(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        indexes = [models.Index(fields=['station', 'key', '-effective_from', '-id'], name='financial_field_timeline')]
         constraints = [models.UniqueConstraint(fields=['station', 'key'], condition=Q(current=True), name='unique_current_financial_field')]
 
 

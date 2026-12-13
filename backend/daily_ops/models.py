@@ -11,6 +11,7 @@ from django.db.models import Q
 
 
 class Station(models.Model):
+    operational_cutover = models.DateField(null=True, blank=True)
     organization = models.ForeignKey('daily_ops.Organization', on_delete=models.PROTECT, null=True, blank=True, related_name='stations')
     name = models.CharField(max_length=150)
     location = models.CharField(max_length=255, blank=True)
@@ -484,7 +485,7 @@ class DailyResult(models.Model):
     def __str__(self):
         return f"Result for entry {self.daily_entry_id}"
 
-from .stage_models import TradingDay, StageRevision, StageReading, StageEvidence, StageDelivery, StageMovement, StageFinancialFact, EquipmentSnapshot, HistoricalEquipmentResolution, DraftHandover, EvidenceRecovery, FinancialLineageRecovery
+from .stage_models import DispenserMeasurement, TradingDay, StageRevision, StageReading, StageEvidence, StageDelivery, StageMovement, StageFinancialFact, EquipmentSnapshot, HistoricalEquipmentResolution, DraftHandover, EvidenceRecovery, FinancialLineageRecovery
 
 from .physical_models import PhysicalCalculation, TankCapacityAttestation, TankThresholdAttestation
 
@@ -497,3 +498,4 @@ from .alert_models import OperationalAlert, AlertReview, NotificationRecipient, 
 
 from .tenancy_models import Organization, OrganizationMembership, StationAssignment, AccessAdministrationEvent
 from .security_models import SecurityEvent
+from .historical_models import HistoricalAttemptEvent, HistoricalImport, HistoricalWorkbook, HistoricalSourceCell, HistoricalProductVersion

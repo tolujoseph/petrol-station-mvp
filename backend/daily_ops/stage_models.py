@@ -3,6 +3,7 @@
 Legacy DailyEntry records intentionally remain separate: their combined facts
 cannot be safely attributed to fabricated operational/financial revisions.
 """
+import uuid
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
@@ -25,6 +26,7 @@ class StageRevision(models.Model):
     class Status(models.TextChoices):
         DRAFT = 'draft', 'Draft'
         SUBMITTED = 'submitted', 'Submitted'
+        PROPOSED = 'proposed', 'Awaiting owner review'
 
     day = models.ForeignKey(TradingDay, on_delete=models.PROTECT, related_name='revisions')
     stage = models.CharField(max_length=16, choices=Stage.choices)
@@ -38,6 +40,8 @@ class StageRevision(models.Model):
     needs_legacy_review = models.BooleanField(default=False)
     submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name='stage_revisions_submitted')
     submitted_at = models.DateTimeField(null=True)
+    published_at = models.DateTimeField(null=True)
+    published_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name='+')
     previous_revision = models.ForeignKey('self', on_delete=models.PROTECT, null=True, related_name='corrections')
     correction_reason = models.TextField(blank=True)
     version = models.PositiveIntegerField(default=1)
@@ -49,7 +53,7 @@ class StageRevision(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['day', 'stage'], condition=Q(status='draft'), name='unique_stage_draft'),
-            models.CheckConstraint(condition=(Q(status='draft', submitted_at__isnull=True, submitted_by__isnull=True) | Q(status='submitted', submitted_at__isnull=False, submitted_by__isnull=False)), name='stage_submission_fields_consistent'),
+            models.CheckConstraint(condition=(Q(status='draft', submitted_at__isnull=True, submitted_by__isnull=True) | Q(status__in=['submitted', 'proposed'], submitted_at__isnull=False, submitted_by__isnull=False)), name='stage_submission_fields_consistent'),
         ]
 
 
@@ -58,6 +62,7 @@ class StageReading(models.Model):
     nozzle = models.ForeignKey('daily_ops.Nozzle', on_delete=models.PROTECT, null=True, related_name='stage_readings')
     tank = models.ForeignKey('daily_ops.Tank', on_delete=models.PROTECT, null=True, related_name='stage_readings')
     closing = models.DecimalField(max_digits=14, decimal_places=2)
+    closing_revision = models.UUIDField(default=uuid.uuid4, editable=False)
     opening = models.DecimalField(max_digits=14, decimal_places=2, null=True)
     opening_source = models.ForeignKey('self', on_delete=models.PROTECT, null=True, related_name='inherited_by')
     legacy_tank_reading = models.ForeignKey('daily_ops.TankReading', on_delete=models.PROTECT, null=True, related_name='inherited_stage_readings')
@@ -77,6 +82,8 @@ class StageReading(models.Model):
 class StageEvidence(models.Model):
     revision = models.ForeignKey(StageRevision, on_delete=models.PROTECT, related_name='evidence')
     reading = models.ForeignKey(StageReading, on_delete=models.PROTECT, null=True, related_name='evidence')
+    reading_revision = models.UUIDField(null=True, editable=False)
+    reading_closing = models.DecimalField(max_digits=14, decimal_places=2, null=True)
     delivery = models.ForeignKey('daily_ops.StageDelivery', on_delete=models.PROTECT, null=True, related_name='evidence')
     financial_fact = models.ForeignKey('daily_ops.StageFinancialFact', on_delete=models.PROTECT, null=True, related_name='evidence')
     file = models.FileField(upload_to='stage_evidence/')
@@ -171,11 +178,16 @@ class DraftHandover(models.Model):
 
 
 class EvidenceRecovery(models.Model):
-    """Append-only audit of a verified evidence recovery or recovery retry."""
+    """Append-only audit of recovery and storage issues observed on submission."""
     evidence = models.ForeignKey(StageEvidence, on_delete=models.PROTECT, related_name='recoveries')
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     recorded_at = models.DateTimeField(auto_now_add=True)
-    action = models.CharField(max_length=24, choices=[('restored', 'Restored'), ('verified_existing', 'Verified existing')])
+    action = models.CharField(max_length=24, choices=[
+        ('restored', 'Restored'), ('verified_existing', 'Verified existing'),
+        ('historical_missing', 'Historical file missing at submission'),
+        ('historical_corrupt', 'Historical file corrupt at submission'),
+        ('historical_unavailable', 'Historical storage unavailable at submission'),
+    ])
     storage_name = models.CharField(max_length=500, blank=True)
 
 
@@ -191,3 +203,22 @@ class FinancialLineageRecovery(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['revision', 'source_fact', 'action'], name='unique_financial_lineage_action')]
+
+
+class DispenserMeasurement(models.Model):
+    """An independently measured test run, kept separate from stock reconciliation."""
+    nozzle = models.ForeignKey('daily_ops.Nozzle', on_delete=models.PROTECT)
+    trading_date = models.DateField()
+    indicated_litres = models.DecimalField(max_digits=12, decimal_places=3)
+    measured_litres = models.DecimalField(max_digits=12, decimal_places=3)
+    reference = models.CharField(max_length=240)
+    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    verified_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(indicated_litres__gt=0, measured_litres__gte=0),
+                                   name='dispenser_measurement_valid'),
+            models.UniqueConstraint(fields=['nozzle', 'trading_date', 'reference'],
+                                    name='unique_dispenser_measurement_reference'),
+        ]

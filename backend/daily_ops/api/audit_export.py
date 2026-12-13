@@ -34,7 +34,7 @@ class AuditExportView(APIView):
             if kind and kind!=name: return
             for pk,day in queryset.values_list('pk',date_field): indexes.append((day,name,pk))
         dates=(start,end)
-        add('stage',StageRevision.objects.filter(day__station=station,day__trading_date__range=dates,status='submitted'),'day__trading_date')
+        add('stage',StageRevision.objects.filter(day__station=station,day__trading_date__range=dates,status__in=['submitted', 'proposed']),'day__trading_date')
         add('deposit',BankDeposit.objects.filter(Q(deposit_date__range=dates) | Q(allocations__trading_date__range=dates),station=station).distinct(),'deposit_date')
         add('ambiguity',FinancialAmbiguityResolution.objects.filter(station=station,revision__day__trading_date__range=dates),'revision__day__trading_date')
         add('financial_review',FinancialCorrectionReview.objects.filter(revision__day__station=station,revision__day__trading_date__range=dates),'revision__day__trading_date')

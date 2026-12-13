@@ -370,6 +370,9 @@ class PriceView(VersionedSettingsView):
         def representation(kind):
             value = resolve_price(station, product, kind, day)
             value['amount'] = str(value['amount']) if value['amount'] is not None else None
+            value['effective_from'] = ProductPrice.objects.filter(
+                pk=value['price_id'], station=station,
+            ).values_list('effective_from', flat=True).first() if value['price_id'] else None
             return value
         return Response({'product_type': product, 'date': day,
                          'selling': representation(ProductPrice.Kind.SELLING),

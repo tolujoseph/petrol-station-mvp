@@ -49,7 +49,7 @@ class StageAPITests(TestCase):
         return response.data
 
     def upload(self, rev, reading, key=None):
-        response = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading': str(reading), 'idempotency_key': str(key or uuid.uuid4()), 'image': SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
+        response = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading': str(reading), 'reading_revision': next(row['closing_revision'] for row in rev['readings'] if row['id'] == reading), 'idempotency_key': str(key or uuid.uuid4()), 'image': SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
         self.assertIn(response.status_code, (200, 201), response.data)
         return response.data
 
@@ -127,6 +127,34 @@ class StageAPITests(TestCase):
         self.assertEqual(self.api.patch(f'/api/stage-revisions/{first["id"]}/', {'expected_version':first['version'], 'notes':'changed'}, format='json').status_code, 400)
         self.assertEqual(len(self.api.get('/api/trading-days/2026-02-01/operational/history/').data), 2)
 
+    def test_reading_setup_previews_openings_without_writing_a_draft(self):
+        from daily_ops.models import VerifiedOpening
+
+        revision = self.create(day='2026-01-30')
+        revision = self.patch(revision, readings=[
+            {'nozzle': self.nozzle.id, 'closing': '100'}, {'tank': self.tank.id, 'closing': '200'},
+        ])
+        for row in revision['readings']:
+            self.upload(revision, row['id'])
+        self.submit(revision)
+        target = self.create()
+        target = self.patch(target, readings=[
+            {'nozzle': self.nozzle.id, 'closing': '120'}, {'tank': self.tank.id, 'closing': '250'},
+        ])
+        response = self.api.get('/api/trading-days/2026-02-01/reading-setup/')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['equipment_confirmed'])
+        self.assertEqual(response.data['openings'], [
+            {'nozzle': self.nozzle.id, 'opening': '100.00', 'gap': True},
+            {'tank': self.tank.id, 'opening': '200.00', 'gap': True},
+        ])
+        self.assertEqual(self.api.get(f'/api/stage-revisions/{target["id"]}/').data['readings'], target['readings'])
+        VerifiedOpening.objects.create(tank=self.tank, trading_date='2026-01-29', reading=0,
+                                       verified_by=self.owner, reason='Verified reading')
+        earlier = self.api.get('/api/trading-days/2026-01-29/reading-setup/').data
+        self.assertIn({'tank': self.tank.id, 'opening': '0.00', 'gap': False}, earlier['openings'])
+        self.assertIn({'nozzle': self.nozzle.id, 'opening': None, 'gap': False}, earlier['openings'])
+
     def test_evidence_retry_and_failed_storage(self):
         rev = self.create()
         rev = self.patch(rev, readings=[{'nozzle':self.nozzle.id, 'closing':'1'}])
@@ -137,7 +165,7 @@ class StageAPITests(TestCase):
         self.assertTrue(b['replayed'])
         self.assertEqual(StageEvidence.objects.count(), 1)
         with patch('django.core.files.storage.filesystem.FileSystemStorage._save', side_effect=OSError('disk failure')):
-            response = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][0]['id']), 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
+            response = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][0]['id']), 'reading_revision':rev['readings'][0]['closing_revision'], 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
             self.assertEqual(response.status_code, 503)
         self.assertEqual(StageEvidence.objects.count(), 1)
 
@@ -202,14 +230,14 @@ class StageAPITests(TestCase):
         rev = self.patch(rev, readings=[{'nozzle':self.nozzle.pk, 'closing':'1'}, {'tank':self.tank.pk, 'closing':'2'}])
         key = uuid.uuid4()
         self.upload(rev, rev['readings'][0]['id'], key)
-        other = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][1]['id']), 'idempotency_key':str(key), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
+        other = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][1]['id']), 'reading_revision':rev['readings'][1]['closing_revision'], 'idempotency_key':str(key), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
         self.assertEqual(other.status_code, 400)
         self.upload(rev, rev['readings'][1]['id'])
         result = self.submit(rev)
         retry = self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json')
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.data['submitted_at'], result['submitted_at'])
-        rejected = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][0]['id']), 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
+        rejected = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(rev['readings'][0]['id']), 'reading_revision':rev['readings'][0]['closing_revision'], 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('a.png', PNG, content_type='image/png')}, format='multipart')
         self.assertEqual(rejected.status_code, 404)
 
     def test_database_failure_cleans_written_evidence(self):

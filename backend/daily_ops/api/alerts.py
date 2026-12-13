@@ -26,6 +26,8 @@ class AlertListView(APIView):
         if request.user.role not in ('owner','supervisor'): raise Http404
         if request.query_params.get('station') and request.query_params['station'] != str(station.id): raise Http404
         rows=OperationalAlert.objects.filter(station=station).prefetch_related('reviews').order_by('-trading_date','-id')
+        if station.operational_cutover:
+            rows = rows.filter(trading_date__gte=station.operational_cutover).exclude(kind='banking')
         if request.query_params.get('start'): rows=rows.filter(trading_date__gte=query_date(request.query_params['start']))
         if request.query_params.get('end'): rows=rows.filter(trading_date__lte=query_date(request.query_params['end']))
         if request.query_params.get('active') in ('true','false'): rows=rows.filter(active=request.query_params['active']=='true')

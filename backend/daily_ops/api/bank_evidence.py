@@ -57,7 +57,8 @@ class BankEvidenceUploadView(APIView):
                         raise serializers.ValidationError({'idempotency_key': 'Key belongs to different evidence or actor.'})
                     verify_stored_evidence(existing)
                     return Response({'id': existing.id, 'replayed': True})
-                if not deposit.current: raise Http404
+                if not deposit.current and not (deposit.proposed_replacement_for_id and not deposit.published_at):
+                    raise Http404
                 from ..services.month_closure import require_open
                 require_open(station, deposit.deposit_date)
                 for allocation in deposit.allocations.all():

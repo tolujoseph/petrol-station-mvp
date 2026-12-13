@@ -278,3 +278,68 @@ PostgreSQL-only cases. SQLite passed 309 tests with 13 PostgreSQL-only skips.
 Django system checks, migration consistency, OpenAPI YAML parsing and tracked
 and untracked whitespace checks passed. No new deadlock appeared in the
 isolated PostgreSQL server log after the pre-fix reproduction.
+
+## Historical workbook imports
+
+Added an append-only station-scoped workbook and product-version store, local
+read-only planning and transactional apply command, reviewed interpretation
+inputs, authorization, historical exports, and an additive oversight field.
+The owner workspace has a read-only historical route with period grouping,
+coverage, issue filters, and workbook/version provenance.
+
+Use `manage.py import_historical --help` for command arguments. The default
+operation is dry-run. Apply requires the reviewed digest, explicit owner,
+organisation, station and date range, and a debug PostgreSQL database reached
+over an explicitly selected Unix socket. Use `--reason` to supersede earlier
+historical interpretations. Optional `--decisions` accepts a JSON array of
+objects with date, lowercase product, field, decimal value and evidence.
+Use explicit zero decisions only when the evidence establishes zero. Review
+decisions are retained in the new immutable batch. The allowed field list is
+in `daily_ops/services/historical_review.py`. Use only independently confirmed,
+deduplicated amounts, and only bank deposits allocated to the reviewed date.
+An incomplete decision set keeps dependent metrics unavailable.
+
+Actual workbook bytes, isolated databases, review settings and report output
+are kept outside both repositories. No historical workflow writes ordinary
+entries, readings, stage status, banking verification, alerts or outbox items.
+
+### Independent acceptance remediation
+
+Mapping version 2 validates bounded addition of nonnegative literals for
+closing stock, pump sales and labelled expense cells and checks the reproduced
+sum against the original cache. Source coordinates, original formula and terms
+remain available through the owner workbook view. The blank-delivery scenario
+is calculated separately using reported prices and the 4.25% owner rule. It
+does not certify the absence of non-sales movements or independently verify a
+receipt. JOF and Shell, expenses and POS product fields have manager-reported
+known subtotals; companion POS matches carry both source pointers and are
+excluded from those subtotals.
+
+Owner reports and oversight now carry a per-product metric projection for
+current reviewed ordinary calculations and historical evidence. Metrics with
+different bases retain separate subtotals. Shared ordinary station costs and
+bank allocations remain in the ordinary station section. Historical workbook
+source lookups accept exact coordinates and paginate bulk provenance.
+
+Apply attempts record start and sanitized terminal events. The successful
+terminal event shares the publication transaction; rollback leaves the start
+event and permits a failed or rejected event to be recorded independently.
+Exact retries record a separate attempt pair. A process killed before an
+outcome leaves a visible start event. After confirming termination an owner
+can run `abandon_historical_attempt --operator ID --station ID --confirm-terminated UUID`
+on the same local review target and rerun the import plan. Workbook binaries
+are accessible to authorized database operators for verification and backup;
+web owners can read station-scoped source cells, without a raw-byte endpoint.
+The review database should use a non-owner application role with SELECT and
+INSERT only for historical tables on any future deployed system.
+
+### Targeted final acceptance fixes
+
+Mapping version 3 labels strict pump gaps as reported-input arithmetic and
+retains earlier immutable versions. Optional evidenced `opening litres` is a
+versioned decision. The reviewed calculation recomputes downstream metrics
+using its effective inputs and checks prior closing continuity without imputing
+an opening. Reviewed chargeable volumes must agree with documented raw volume
+and deductions. A negative expected cash amount stays visible while deposit
+expectation and bank variance require review. Invalid date scopes are recorded
+as rejected apply attempts after the local-target check.

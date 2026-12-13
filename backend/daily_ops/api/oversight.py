@@ -10,6 +10,7 @@ from ..services.stages import official_revisions
 from .banking import reconciliation
 from .business_dates import inclusive_dates
 from .foundation import query_date, station_for
+from .historical_projection import historical_days, legacy_days, project_day
 from .stages import stage_status, submission_deadline
 
 
@@ -30,7 +31,9 @@ class DailyOversightView(APIView):
         except ValueError:
             raise serializers.ValidationError({'page': 'Use a positive integer.'})
         if page < 1: raise serializers.ValidationError({'page': 'Use a positive integer.'})
-        count = (end - start).days + 1
+        if station.operational_cutover:
+            start = max(start, station.operational_cutover)
+        count = max(0, (end - start).days + 1)
         offset = (page - 1) * 31
         if offset >= count:
             return Response({'station': station.id, 'start': start, 'end': end, 'product': product,
@@ -42,6 +45,8 @@ class DailyOversightView(APIView):
         revisions = {(r.day.trading_date, r.stage): r for r in official_revisions(station, include_unreviewed=True).filter(day__trading_date__range=(first, last)).select_related('day')}
         physical = {r.trading_date: r for r in PhysicalCalculation.objects.filter(station=station, trading_date__range=(first, last), current=True)}
         financial = {r.trading_date: r for r in FinancialCalculation.objects.filter(station=station, trading_date__range=(first, last), current=True)}
+        historical = {} if station.operational_cutover else historical_days(station, first, last)
+        legacy = legacy_days(station, first, last) if not product and not station.operational_cutover else {}
         result = []
         for day in inclusive_dates(first, last):
             op, fin = revisions.get((day, 'operational')), revisions.get((day, 'financial'))
@@ -59,11 +64,12 @@ class DailyOversightView(APIView):
                             'result': {'products': [item for item in payload.get('products', []) if item.get('product') == product], 'station_totals_omitted': True}}
                 return {'status': payload.get('status'), 'id': row.id, 'calculated_at': row.calculated_at, 'result': payload}
             # Shared banking obligations are not apportioned to products.
-            bank = None if product else reconciliation(station, day)[0]
+            bank = None if product or station.operational_cutover else reconciliation(station, day)[0]
             if bank is not None and f is None and bank['financial_calculation'] is not None:
                 bank.update(financial_calculation=None, expected_deposit=None, outstanding=None,
                             excess=None, discrepancy=None, status='unavailable',
                             reason='Financial calculation does not match the current reviewed submissions.')
-            result.append({'trading_date': day, 'stages': state, 'physical': output(p), 'financial': output(f), 'banking': bank})
+            result.append({'trading_date': day, 'stages': state, 'physical': output(p), 'financial': output(f), 'banking': bank, 'historical_products': [code for code in historical.get(day, {}) if not product or code == product],
+                           'reconciliation_sources': project_day(historical.get(day, {}), p, f, product, legacy.get(day))})
         return Response({'station': station.id, 'start': start, 'end': end, 'product': product, 'count': count,
                          'page': page, 'page_size': 31, 'generated_at': timezone.now(), 'results': result})

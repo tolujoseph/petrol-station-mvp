@@ -92,3 +92,95 @@ for the later focused security and evidence checks.
 - Full credit accounts, POS settlement, automatic banking, intraday prices,
   tank transfers, expense approval and WhatsApp notifications are outside
   the release scope.
+
+
+## Financial field cutover after migration 0068
+
+Before reopening manager entry, inventory each station's active undated financial fields
+with an authorized station owner. Select the first trading date for prospective use of
+the reviewed configuration. The date must be today or later in Africa/Lagos and must
+pass the existing accounting-month guard.
+
+From the backend directory, preview each affected station using its explicit station
+and owner IDs. Use the same parameters with `--apply` after the owner confirms the list
+and date. The command records the owner, reason, and effective date on each new version.
+
+```sh
+python manage.py cutover_financial_fields --station STATION_ID --owner OWNER_ID \
+  --effective-from YYYY-MM-DD --reason "Owner reviewed the cutover configuration"
+python manage.py cutover_financial_fields --station STATION_ID --owner OWNER_ID \
+  --effective-from YYYY-MM-DD --reason "Owner reviewed the cutover configuration" --apply
+```
+
+Repeat the preview to confirm there are no active undated fields left for the station.
+A retry after successful publication is a no-op. Already dated keys and undated inactive
+fields are outside the cutover. Historical versions retain their unknown dates, and
+existing facts keep their original field version and classification. Days before cutover
+continue to require explicitly supported dated configuration for use of a configured
+field on a new fact. Verify the applicable POS, customer, and expense options on the
+selected cutover trading date before releasing manager entry.
+
+## December 2026 operational pilot gate
+
+1. Agree the first live trading date with the station owner (proposed **14 December
+   2026**). The pilot ends **31 December**. Both daily forms are due at noon
+   Africa/Lagos on the following day. A late submission remains valid and is
+   marked late. Keep September–November workbook imports in Historical Imports.
+2. Stop any scheduled `deliver_alert_notifications` jobs before rollout. Retain
+   in-platform alert refresh. For a cutover station, detection creates no new
+   outbound items and the delivery worker cancels pending or failed items without
+   sending. Preserve the outbox and previously recorded deposits and evidence.
+3. Back up PostgreSQL and matching private evidence versions. Rehearse the migration
+   plan and rollback against an isolated restore. Use a direct connection for
+   PostgreSQL dumps and maintenance, and run one migration job through 0071.
+   Run `manage.py check --deploy --fail-level ERROR`, verify the private bucket
+   sentinel via `/health/ready/`, and inventory evidence with
+   `manage.py check_evidence_storage`. Confirm the candidate's
+   HTTPS hosts, trusted origins, login/CSRF, and the frontend `/api` rewrite.
+   Stage the candidate without moving traffic. Follow DEPLOYMENT.md for runtime
+   settings and the release environment checks.
+4. Confirm the dated equipment list and mappings in owner settings before any
+   pilot entry. Reconcile the documented four pumps, eight nozzles, and three
+   tanks with the station register. The equipment conversion command in
+   DEPLOYMENT.md is a preview unless `--apply` is supplied. Use it only if that
+   conversion is still needed. Record each verified cutover opening from Dad's
+   signed readings using the exact date and equipment IDs in **Settings →
+   Verified initial readings**. Confirm PMS and AGO selling prices and landing
+   costs and the dated per-product reconciliation settings. Raw physical
+   discrepancy tolerance is 1 L, revenue comparison tolerance is NGN 1,000,
+   and delivery difference tolerance is zero. The adjusted estimate remains
+   separate from the raw stock difference. Independent dispenser test volumes
+   are recorded in litres with a reference in **Physical reconciliation**;
+   their signed difference is displayed separately and never changes stock
+   or reported sales. Do not configure an under-delivery target.
+5. Preview and apply the financial-field cutover above, using the same first live
+   date. Confirm the available POS, customer and expense fields as the pilot
+   manager. Then preview and apply the operational cutover with the same IDs and
+   date, while pilot entry is still held:
+
+   ```sh
+   python manage.py configure_operational_cutover --station STATION_ID --owner OWNER_ID --date 2026-12-14
+   python manage.py configure_operational_cutover --station STATION_ID --owner OWNER_ID --date 2026-12-14 --apply
+   ```
+
+   The command refuses a missing opening, missing dated equipment, affected
+   closed month, or existing stage activity at or after the boundary. Resolve
+   those conditions with the owner before opening entry. A retry with the same
+   date is a no-op. The cutover is retained as the historical boundary.
+6. Give the first-week operator a named manager account with explicit station
+   access, and retain a separate owner account. Confirm both forms, the full
+   opening checklist, photo validation and retake, late capture, and a manager
+   correction proposal that leaves the official record unchanged until authorized
+   publication. Check reported deposits, the absence of bank reconciliation and
+   verification actions, and suppressed mail. Run physical then financial
+   recalculation via the owner workflow and compare raw and reported figures.
+   Keep candidate write tests on an isolated fixture. After the first week,
+   authorize the incoming manager, use owner draft handover for unfinished work,
+   and review station permissions and active sessions.
+7. Keep December open. The pilot guard disables closure on cutover stations
+   until the January closure feature is ready. January requires owner-only close
+   after all in-scope issues are resolved, with documented remarks allowed
+   without changing the original figures. Weekly review is a recommendation.
+
+The field cutovers and pilot restrictions are station-scoped. Existing stations
+without an operational cutover retain their accepted behavior until configured.

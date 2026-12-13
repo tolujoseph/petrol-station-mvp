@@ -29,3 +29,7 @@ def lock_station_for_actor(station, actor, *, owner_only=False, allow_supervisor
             or (not allow_supervisor and current.role == User.Role.SUPERVISOR)):
         raise Http404
     return locked
+
+
+def can_publish_corrections(actor, station):
+    return can_access_station(actor, station) and (actor.role == User.Role.OWNER or platform_admin(actor))

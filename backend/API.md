@@ -226,13 +226,30 @@ calendar date. Submissions after that instant are accepted and returned as late.
   requires gross-cash and independently entered remaining-cash facts; zero is
   valid and multiple product-attributed facts are supported. Multiple other facts are supported.
 * `POST /api/stage-revisions/42/evidence/` uses multipart fields `image`,
-  `idempotency_key` (UUID), and at most one of `reading`, `delivery`, or `financial_fact`. Reading evidence
-  must be a valid image; delivery evidence may be a document. Omit both for
-  general stage evidence; financial-stage attachments may be documents. The
-  same key, bytes and target replay the saved ID while the draft is editable; a reused key with different bytes or target is rejected. Files are stored
+  `idempotency_key` (UUID), and at most one of `reading`, `delivery`, or
+  `financial_fact`. A reading upload also requires `reading_revision` from the
+  reading's `closing_revision` in the draft API. The server saves the exact closing
+  value with the photograph. An outdated revision returns 409. Changing the closing
+  value leaves earlier photos in `evidence` and excludes them from `current_evidence`.
+  The latest retake for the current closing revision is the required photo. The
+  submission audit records any missing, corrupt, or unavailable earlier photo,
+  including its original metadata, without requiring its recovery. The response
+  exposes the observation as `storage_issue_at_submission` on the original record.
+  Previously uploaded photos with unknown closing bindings remain visible in history.
+  An editable draft needs a current photo for every required reading to submit.
+  Reading evidence must be a valid image. Delivery and financial-stage attachments
+  may be documents. Omit all targets for general stage evidence. The same key,
+  bytes and binding replay the saved ID. A current reading upload can be replayed
+  by its submitter after submission. A reused key with different details is rejected. Files are stored
   before the database row and cleaned up on ordinary database failure. A storage
   backend failure or process crash can still leave an orphaned file: storage
   reconciliation and private production object storage belong to Milestone 8.
+* `GET /api/trading-days/YYYY-MM-DD/reading-setup/` returns the equipment IDs and
+  opening readings applicable to the selected station and date. An absent opening
+  is null. The `gap` flag indicates a closing reading from before the previous
+  trading day. When historical equipment is unconfirmed, the current register is
+  provided for reference. The preview writes no readings. Submission resolves and
+  records the applicable openings under the station lock.
 * `POST /api/stage-revisions/42/submit/` takes `{"expected_version":2}`.
   Missing known required readings or photographs returns 400 and preserves the
   draft. Repeating a successful submission by its actor returns the same
@@ -482,13 +499,20 @@ unresolved and block a complete net result. Cash-paid expenses alone reduce
 expected remaining cash and expected deposit; deposit verification is deferred.
 
 Owners create financial fields with `POST /api/station/financial-fields/`
-(`name`, `classification`, optional `active`). Create an audited version with
-`POST /api/station/financial-fields/{key}/`, providing `expected_revision` and
-`reason`; setting `active` false hides a field, true restores it. `GET` lists
-current versions; `?history=true` or the key endpoint exposes history. Financial
-facts can supply an active `field_version` ID; the server fixes its classification
-and retains the version reference. Managers cannot configure fields. Existing
-classification-based facts continue to work.
+(`name`, `classification`, `effective_from`, optional `active`). Create an audited
+version with `POST /api/station/financial-fields/{key}/`, providing
+`expected_revision` and `reason`. Setting `active` false deactivates a field from
+the effective trading date and setting it true restores it. Closed accounting
+months restrict effective-date changes. The collection endpoint lists the latest
+configuration edit for each field. Use `?history=true` or the key endpoint for
+history and `?trading_date=YYYY-MM-DD` for the applicable version on a trading date.
+When versions share an effective date, the latest edit for that date applies.
+Older versions with an unknown effective date are shown in configuration history.
+Use the station cutover procedure in RELEASE_READINESS.md before reopening manager entry.
+New facts and explicit owner reclassifications use an active version applicable on
+the draft's trading date. Existing draft and submitted facts keep their recorded
+classification and version. Corrections copy that snapshot and require an explicit
+reasoned owner edit to reclassify it. Managers cannot configure fields.
 
 #### Financial coverage and classification safeguards
 
@@ -845,3 +869,53 @@ Selected fields from a demo `GET /api/trading-days/2026-01-02/bank-reconciliatio
 ```json
 {"trading_date":"2026-01-02","financial_calculation":null,"expected_deposit":null,"allocated_deposits":"50","allocation_ids":[1],"evidence_ids":[],"calendar_id":null,"due_date":"2026-01-05","outstanding":null,"excess":null,"discrepancy":null,"calendar":"provisional_monday_friday","status":"unavailable","reason":"Current expected deposit is unavailable.","verification":null,"result_version":null}
 ```
+
+## Historical workbook investigation
+
+Owner-only `GET /api/station/historical/` uses the normal selected-station and
+organisation access checks. It cannot read another station's batch by ID.
+
+- `start` and `end` are inclusive trading dates with at most 367 calendar days.
+  `product` is optional (PMS or AGO). `grouping` is daily, weekly (Monday),
+  monthly, yearly or custom. The default is custom.
+- Results have product, trading date, version ID, predecessor, current marker,
+  import ID, provenance-linked inputs, manager metrics and independent metrics.
+  `history=true` adds superseded versions. Period coverage always uses current
+  versions and excludes dates covered by an ordinary entry.
+- A metric reports basis, decimal-string value or null, missing dependencies,
+  and original manager cell/value when comparable. Delta is independent minus
+  manager. Coverage includes known subtotal and available/expected product days.
+  The default denominator expects both products for each selected date.
+- `imports=true` lists the most recent 100 batches with their date scopes.
+- `batch=<id>` returns the immutable plan, operator, original workbook hash,
+  and source cells. Optional `date` and exact `sheet` filter source rows.
+  Invalid dates and original period summaries remain available in unfiltered
+  source results.
+- `export_format=csv|json|xlsx|pdf` exports the historical report. CSV, XLSX
+  and PDF use the same report rows. JSON retains the detailed response.
+- Daily oversight adds `historical_products` to each row. Official stage
+  status and existing operational reporting retain their original semantics.
+
+A historical product result and an equipment-backed ordinary result can have
+different coverage, basis and units. Compare them separately. Historical
+reported-input arithmetic is distinct from conditional or platform metrics.
+
+Remediation adds `source_coverage` to the owner period report and
+`reconciliation_sources` to daily oversight. Populated ordinary metrics take
+precedence for their exact product/day/metric selection; incomplete results
+supply only their available values. Series with different provenance or
+calculation bases are tracked separately and never summed together.
+Workbook evidence remains visible alongside the selected daily result.
+Historical source results accept `workbook`, exact `sheet`, `cell`, `product`,
+`date` and `page`; bulk results contain at most 250 cells. Owners can query
+`attempts=true` to inspect their selected station's append-only import audit.
+
+Current reviewed ordinary stock and pump values define their raw gap together.
+If only one ordinary component is available, the selected gap is unavailable
+and the independent workbook gap remains in the historical comparison.
+Submitted and available legacy calculations have a separate station-level
+`legacy.station.*` series for unfiltered reports, with station-day coverage.
+Legacy values are never allocated to individual products. Unified PDF and XLSX
+reports use separate source-series columns. Historical flat exports distinguish
+strict arithmetic, verified formula inputs (including derivation terms) and the
+assumptions used for workbook scenarios.

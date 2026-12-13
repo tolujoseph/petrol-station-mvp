@@ -8,7 +8,7 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
-from daily_ops.models import StageEvidence, EvidenceRecovery, User
+from daily_ops.models import StageEvidence, StageReading, EvidenceRecovery, User
 from daily_ops.tests import test_stages_api
 from daily_ops.api.stages import EvidenceMissing, EvidenceStorageUnavailable
 
@@ -31,12 +31,12 @@ class EvidenceRecoveryTests(TestCase):
         rev = self.create()
         rev = self.patch(rev, readings=[{'nozzle': self.nozzle.id, 'closing':'1'}])
         key = uuid.uuid4(); reading = rev['readings'][0]['id']
-        result = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(reading), 'idempotency_key':str(key), 'image':self.file()}, format='multipart')
+        result = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'reading':str(reading), 'reading_revision':str(StageReading.objects.get(pk=reading).closing_revision), 'idempotency_key':str(key), 'image':self.file()}, format='multipart')
         self.assertEqual(result.status_code, 201)
         return rev, reading, key, StageEvidence.objects.get(pk=result.data['id'])
 
     def replay(self, revision, reading, key, content=None):
-        return self.api.post(f'/api/stage-revisions/{revision}/evidence/', {'reading':str(reading), 'idempotency_key':str(key), 'image':self.file(content)}, format='multipart')
+        return self.api.post(f'/api/stage-revisions/{revision}/evidence/', {'reading':str(reading), 'reading_revision':str(StageReading.objects.get(pk=reading).closing_revision), 'idempotency_key':str(key), 'image':self.file(content)}, format='multipart')
 
     def recover(self, evidence, content=None):
         return self.api.post(f'/api/stage-evidence/{evidence.pk}/recover/', {'image':self.file(content)}, format='multipart')
@@ -118,6 +118,50 @@ class EvidenceRecoveryTests(TestCase):
         submitted = self.submit(rev)
         self.assertEqual(submitted['status'], 'submitted')
         self.assertEqual(self.api.get(f'/api/stage-evidence/{evidence.pk}/').status_code, 200)
+
+    def test_missing_earlier_photograph_does_not_block_a_valid_retake(self):
+        for day, replacement_value in [('2026-02-01', '200'), ('2026-02-02', '100')]:
+            with self.subTest(replacement_value=replacement_value):
+                rev = self.create(day=day)
+                facts = [{'nozzle': self.nozzle.id, 'closing': '100'}, {'tank': self.tank.id, 'closing': '20'}]
+                rev = self.patch(rev, readings=facts)
+                nozzle = next(row for row in rev['readings'] if row['nozzle'])
+                tank = next(row for row in rev['readings'] if row['tank'])
+                original = StageEvidence.objects.get(pk=self.upload(rev, nozzle['id'])['id'])
+                self.upload(rev, tank['id'])
+                original_binding = original.reading_revision, original.reading_closing, original.file.name, original.sha256
+                original.file.storage.delete(original.file.name)
+
+                facts[0]['closing'] = replacement_value
+                rev = self.patch(rev, readings=facts)
+                submit_path = f'/api/stage-revisions/{rev["id"]}/submit/'
+                body = {'expected_version': rev['version']}
+                self.assertIn(self.api.post(submit_path, body, format='json').status_code, (400, 409))
+                retake = StageEvidence.objects.get(pk=self.upload(rev, nozzle['id'])['id'])
+                retake.file.storage.delete(retake.file.name)
+                self.assertEqual(self.api.post(submit_path, body, format='json').status_code, 409)
+                with retake.file.storage.open(retake.file.name, 'wb') as stream:
+                    stream.write(b'not the original bytes')
+                self.assertEqual(self.api.post(submit_path, body, format='json').status_code, 409)
+                self.assertEqual(original.recoveries.count(), 0)
+                self.assertEqual(self.recover(retake).status_code, 200)
+                official = self.submit(rev)
+
+                original.refresh_from_db()
+                self.assertEqual((original.reading_revision, original.reading_closing, original.file.name, original.sha256), original_binding)
+                nozzle = next(row for row in official['readings'] if row['nozzle'])
+                self.assertEqual(nozzle['current_evidence'], [retake.id])
+                self.assertCountEqual(nozzle['evidence'], [original.id, retake.id])
+                old_photo = next(item for item in official['evidence'] if item['id'] == original.id)
+                self.assertEqual(old_photo['storage_issue_at_submission'], 'historical_missing')
+                self.assertEqual(original.recoveries.get().action, 'historical_missing')
+                self.assertEqual(self.api.get(f'/api/stage-evidence/{original.id}/').status_code, 409)
+
+                correction = self.create(day=day, reason='Review recorded closing', expected_official_revision=rev['id'])
+                self.assertEqual(correction['evidence'], [])
+                history = self.api.get(f'/api/trading-days/{day}/operational/history/').data
+                prior = next(row for row in history if row['id'] == official['id'])
+                self.assertEqual(prior['evidence'], official['evidence'])
 
     def test_database_failure_cleans_unrecorded_recovery_file(self):
         from pathlib import Path

@@ -12,6 +12,7 @@ from ..models import BankDeposit, BankAllocation
 from .business_dates import BusinessDateField
 from .foundation import lock_authorized_station, query_date, station_for
 from ..services.month_closure import require_open
+from ..services.access import can_publish_corrections
 
 
 class AllocationInput(serializers.Serializer):
@@ -53,13 +54,16 @@ def detail(row):
     return {'id': row.id, 'idempotency_key': str(row.key), 'deposit_date': row.deposit_date,
             'amount': str(row.amount), 'bank_account': row.bank_account, 'reference': row.reference,
             'notes': row.notes, 'recorded_by': row.created_by_id, 'recorded_at': row.created_at,
-            'supersedes': row.supersedes_id, 'reason': row.reason, 'current': row.current, 'voided': row.voided, 'evidence': evidence,
+            'supersedes': row.supersedes_id, 'proposed_replacement_for': row.proposed_replacement_for_id,
+            'awaiting_review': bool(row.proposed_replacement_for_id and not row.published_at),
+            'published_by': row.published_by_id, 'published_at': row.published_at, 'reason': row.reason, 'current': row.current, 'voided': row.voided, 'evidence': evidence,
             'allocations': [{'id': a.id, 'trading_date': a.trading_date, 'amount': str(a.amount),
                              'product_type': a.product_type or None} for a in row.allocations.all()]}
 
 
 class BankDepositView(APIView):
     permission_classes = [IsAuthenticated]
+    approve_proposal = False
 
     def get(self, request, deposit_id=None):
         station = station_for(request.user, request=request)
@@ -71,8 +75,12 @@ class BankDepositView(APIView):
         if request.query_params.get('history') != 'true': rows = rows.filter(current=True)
         return Response([detail(row) for row in rows])
 
-    def post(self, request):
-        station = station_for(request.user, request=request)
+    def post(self, request, deposit_id=None):
+        station = station_for(request.user, request=request, review=self.approve_proposal)
+        if self.approve_proposal:
+            return self.publish(request, station, deposit_id)
+        if deposit_id is not None:
+            raise Http404
         serializer = DepositInput(data=request.data); serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         fingerprint_data = dict(data)
@@ -80,7 +88,7 @@ class BankDepositView(APIView):
             fingerprint_data.pop('voided')  # Preserve keys recorded before void support.
         fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True, default=str, separators=(',', ':')).encode()).hexdigest()
         with transaction.atomic():
-            lock_authorized_station(request, station)
+            station = lock_authorized_station(request, station)
             existing = BankDeposit.objects.filter(station=station, key=data['idempotency_key']).first()
             if existing:
                 if existing.created_by_id != request.user.id or existing.fingerprint != fingerprint:
@@ -90,6 +98,8 @@ class BankDepositView(APIView):
             for allocation in data['allocations']:
                 require_open(station, allocation['trading_date'])
             old = None
+            proposal = bool(station.operational_cutover and data.get('supersedes') and
+                            not can_publish_corrections(request.user, station))
             if data.get('supersedes'):
                 old = BankDeposit.objects.filter(station=station, pk=data['supersedes'], current=True).first()
                 if not old: raise serializers.ValidationError({'supersedes': 'Current station deposit not found; refresh before correcting.'})
@@ -98,19 +108,62 @@ class BankDepositView(APIView):
                     require_open(station, allocation.trading_date)
                 if data['voided'] and old.amount != data['amount']:
                     raise serializers.ValidationError({'amount': 'A void must retain the previous recorded amount.'})
-                old.current = False; old.save(update_fields=['current'])
-            if data['reference'] and BankDeposit.objects.filter(station=station, current=True, bank_account=data['bank_account'], reference=data['reference']).exists():
+                if not proposal:
+                    old.current = False
+                    old.save(update_fields=['current'])
+            if data['reference'] and BankDeposit.objects.filter(
+                station=station, current=True, bank_account=data['bank_account'], reference=data['reference'],
+            ).exclude(pk=old.pk if old else None).exists():
                 raise serializers.ValidationError({'reference': 'This bank account and reference are already recorded for the station.'})
             row = BankDeposit.objects.create(station=station, key=data['idempotency_key'], fingerprint=fingerprint,
                 deposit_date=data['deposit_date'], amount=data['amount'], bank_account=data['bank_account'],
-                reference=data['reference'], notes=data['notes'], created_by=request.user, supersedes=old,
-                reason=data.get('reason', ''), voided=data['voided'])
+                reference=data['reference'], notes=data['notes'], created_by=request.user,
+                supersedes=old if not proposal else None, proposed_replacement_for=old if proposal else None,
+                current=not proposal, reason=data.get('reason', ''), voided=data['voided'])
             BankAllocation.objects.bulk_create([BankAllocation(deposit=row, **a) for a in data['allocations']])
             from ..services.alerts import schedule_refresh
             affected = {a['trading_date'] for a in data['allocations']}
             if old: affected.update(old.allocations.values_list('trading_date', flat=True))
-            for day in affected: schedule_refresh(station.id, day)
+            if not proposal:
+                for day in affected:
+                    schedule_refresh(station.id, day)
         return Response({**detail(row), 'replayed': False}, status=201)
+
+    def publish(self, request, station, deposit_id):
+        from django.utils import timezone
+        from ..services.alerts import schedule_refresh
+
+        with transaction.atomic():
+            station = lock_authorized_station(request, station, review=True)
+            if not station.operational_cutover or not can_publish_corrections(request.user, station):
+                raise Http404
+            row = BankDeposit.objects.filter(pk=deposit_id, station=station, proposed_replacement_for__isnull=False).first()
+            if not row:
+                raise Http404
+            if row.published_at:
+                return Response(detail(row))
+            previous = row.proposed_replacement_for
+            if not previous.current:
+                raise serializers.ValidationError({'supersedes': 'The reported deposit changed. Submit a new proposal.'})
+            for record in (previous, row):
+                require_open(station, record.deposit_date)
+                for allocation in record.allocations.all():
+                    require_open(station, allocation.trading_date)
+            if row.reference and BankDeposit.objects.filter(
+                station=station, current=True, bank_account=row.bank_account, reference=row.reference,
+            ).exclude(pk=previous.pk).exists():
+                raise serializers.ValidationError({'reference': 'This reference is already recorded for the station.'})
+            previous.current = False
+            previous.save(update_fields=['current'])
+            row.current = True
+            row.supersedes = previous
+            row.published_by = request.user
+            row.published_at = timezone.now()
+            row.save(update_fields=['current', 'supersedes', 'published_by', 'published_at'])
+            dates = BankAllocation.objects.filter(deposit__in=[previous, row]).values_list('trading_date', flat=True).distinct()
+            for day in dates:
+                schedule_refresh(station.id, day)
+        return Response(detail(row))
 
 
 class CalendarInput(serializers.Serializer):
@@ -131,6 +184,8 @@ class BankingCalendarView(APIView):
     def get(self, request):
         from ..models import BankingCalendar
         station = station_for(request.user, request=request)
+        if station.operational_cutover:
+            raise Http404
         return Response([{'id': row.id, 'effective_from': row.effective_from, 'working_weekdays': row.working_weekdays,
                           'excluded_dates': row.excluded_dates, 'reason': row.reason, 'actor': row.created_by_id,
                           'recorded_at': row.created_at} for row in BankingCalendar.objects.filter(station=station).order_by('-effective_from', '-id')])
@@ -138,10 +193,14 @@ class BankingCalendarView(APIView):
     def post(self, request):
         from ..models import BankingCalendar
         station = station_for(request.user, request=request, write=True)
+        if station.operational_cutover:
+            raise Http404
         inp = CalendarInput(data=request.data); inp.is_valid(raise_exception=True)
         data = inp.validated_data
         with transaction.atomic():
-            lock_authorized_station(request, station)
+            station = lock_authorized_station(request, station)
+            if station.operational_cutover:
+                raise Http404
             previous = BankingCalendar.objects.filter(station=station, effective_from=data['effective_from']).order_by('-id').first()
             dates = sorted({d.isoformat() for d in data['excluded_dates']})
             if previous and previous.working_weekdays == data['working_weekdays'] and previous.excluded_dates == dates and previous.created_by_id == request.user.id and previous.reason == data['reason']:
@@ -217,6 +276,8 @@ class BankReconciliationView(APIView):
         from ..models import BankVerification, BankReconciliationResult, BankDepositEvidence
         from .stages import verify_stored_evidence
         station = station_for(request.user, request=request)
+        if station.operational_cutover:
+            raise Http404
         day = query_date(trading_date)
         result, observation = reconciliation(station, day)
         fingerprint = observation_fingerprint(observation)
@@ -238,9 +299,13 @@ class BankReconciliationView(APIView):
     def post(self, request, trading_date):
         from ..models import BankReconciliationResult
         station = station_for(request.user, request=request)
+        if station.operational_cutover:
+            raise Http404
         day = query_date(trading_date)
         with transaction.atomic():
-            lock_authorized_station(request, station)
+            station = lock_authorized_station(request, station)
+            if station.operational_cutover:
+                raise Http404
             require_open(station, day)
             result, observation = reconciliation(station, day)
             fingerprint = observation_fingerprint(observation)
@@ -256,13 +321,17 @@ class BankVerificationView(APIView):
         from ..models import BankVerification, BankDepositEvidence
         from .stages import verify_stored_evidence
         station = station_for(request.user, request=request, write=True)
+        if station.operational_cutover:
+            raise Http404
         day = query_date(trading_date)
         class Input(serializers.Serializer):
             reason = serializers.CharField(allow_blank=False, trim_whitespace=True)
             observation_version = serializers.RegexField(r'^[0-9a-f]{64}$')
         inp = Input(data=request.data); inp.is_valid(raise_exception=True)
         with transaction.atomic():
-            lock_authorized_station(request, station, write=True)
+            station = lock_authorized_station(request, station, write=True)
+            if station.operational_cutover:
+                raise Http404
             require_open(station, day)
             result, observation = reconciliation(station, day)
             fingerprint = observation_fingerprint(observation)
@@ -289,6 +358,8 @@ class BankObligationsView(APIView):
     def get(self, request):
         from datetime import timedelta
         station = station_for(request.user, request=request)
+        if station.operational_cutover:
+            raise Http404
         start, end = query_date(request.query_params.get('start')), query_date(request.query_params.get('end'))
         if start > end or (end - start).days > 366:
             raise serializers.ValidationError({'end': 'Specify a range of at most 367 days.'})

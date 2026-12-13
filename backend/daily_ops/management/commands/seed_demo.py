@@ -120,7 +120,12 @@ class Command(BaseCommand):
                 ImageDraw.Draw(image).text((10, 20), 'SYNTHETIC DEMO', fill='black')
                 buffer = BytesIO()
                 image.save(buffer, format='PNG')
-                response = client.post(f'/api/stage-revisions/{draft["id"]}/evidence/', {'reading':reading['id'], 'idempotency_key':str(uuid4()), 'image':SimpleUploadedFile('demo.png', buffer.getvalue(), content_type='image/png')}, **host)
+                response = client.post(f'/api/stage-revisions/{draft["id"]}/evidence/', {
+                    'reading': reading['id'],
+                    'reading_revision': reading['closing_revision'],
+                    'idempotency_key': str(uuid4()),
+                    'image': SimpleUploadedFile('demo.png', buffer.getvalue(), content_type='image/png'),
+                }, **host)
                 if response.status_code != 201:
                     raise RuntimeError(f'Demo evidence failed: {response.content.decode()}')
             response = client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, content_type='application/json', **host)

@@ -11,6 +11,7 @@ from ..models import BankAllocation, FinancialCalculation, PhysicalCalculation
 from ..services.stages import official_revisions
 from .business_dates import inclusive_dates
 from .foundation import query_date, station_for
+from .historical_projection import historical_days, legacy_days, project_day, project_period
 
 
 FINANCIAL = ('expected_revenue','pump_revenue','accounted_revenue','sales_fuel_cost','operating_expenses',
@@ -104,17 +105,25 @@ class PeriodReportView(APIView):
         try: page=int(request.query_params.get('page','1'))
         except ValueError: raise serializers.ValidationError({'page':'Use a positive integer.'})
         if page<1: raise serializers.ValidationError({'page':'Use a positive integer.'})
+        fresh = bool(station.operational_cutover)
+        if fresh:
+            start = max(start, station.operational_cutover)
         revisions={(r.day.trading_date,r.stage):r for r in official_revisions(station,include_unreviewed=True).filter(day__trading_date__range=(start,end)).select_related('day')}
         physical={r.trading_date:r for r in PhysicalCalculation.objects.filter(station=station,trading_date__range=(start,end),current=True)}
         financial={r.trading_date:r for r in FinancialCalculation.objects.filter(station=station,trading_date__range=(start,end),current=True)}
         allocated=dict(BankAllocation.objects.filter(deposit__station=station,deposit__current=True,deposit__voided=False,
                        trading_date__range=(start,end)).values_list('trading_date').annotate(total=Sum('amount'))) if not product else {}
         names=[f'financial.{key}' for key in FINANCIAL]+[f'physical.{key}' for key in PHYSICAL]+[f'sales.{key}' for key in SALES]
-        if not product: names += [f'cash.{key}' for key in CASH]+[f'banking.{key}' for key in BANK]
+        if not product:
+            names += [f'cash.{key}' for key in CASH]
+            if not fresh:
+                names += [f'banking.{key}' for key in BANK]
+        history = {} if fresh else historical_days(station, start, end)
+        legacy = legacy_days(station, start, end) if not product and not fresh else {}
         groups={}
         for day in inclusive_dates(start, end):
             key=period_key(day,group)
-            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[]})
+            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[], 'projection':[]})
             bucket['end']=day; bucket['days']+=1
             op,fin=revisions.get((day,'operational')),revisions.get((day,'financial'))
             op_ok=bool(op and not op.needs_equipment_review and not op.needs_legacy_review)
@@ -126,6 +135,7 @@ class PeriodReportView(APIView):
                     or f.financial_revision_id!=(fin.id if fin_ok else None)
                     or f.operational_revision_id!=(op.id if op_ok else None)
                     or f.physical_calculation_id!=(p.id if p else None)): f=None
+            bucket['projection'].append(project_day(history.get(day, {}), p, f, product, legacy.get(day)))
             p_data=next((item for item in p.payload.get('products',[]) if item.get('product')==product),{}) if p and product else (p.payload.get('station_totals',{}) if p else {})
             f_data=product_financial(f.payload,product) if f and product else (f.payload.get('station',{}) if f else {})
             for name in FINANCIAL: bucket['metrics']['financial.'+name].append(number(f_data.get(name)))
@@ -135,6 +145,8 @@ class PeriodReportView(APIView):
             if not product:
                 cash=f.payload.get('cash',{}) if f else {}
                 for name in CASH: bucket['metrics']['cash.'+name].append(number(cash.get(name)))
+                if fresh:
+                    continue
                 actual=allocated.get(day,Decimal('0'))
                 expected=number(cash.get('expected_bank_deposit'))
                 difference=expected-actual if expected is not None and expected>=0 else None
@@ -149,7 +161,9 @@ class PeriodReportView(APIView):
                     metrics[f'financial.{method}_net_before_shared']=metrics.pop(f'financial.{method}_net_profit')
             output.append({'period':key,'start':bucket['start'],'end':bucket['end'],'days':bucket['days'],
                            'missing_stage_dates':bucket['missing_stage_dates'],
-                           'metrics':metrics})
+                           'metrics':metrics,
+                           **({'source_coverage': project_period(bucket['projection'], bucket['days'] * (1 if product else 2), bucket['days']),
+                               **({'daily_sources': bucket['projection'][0]} if group == 'daily' else {})} if any(bucket['projection']) else {})})
         return Response({'station':station.id,'start':start,'end':end,'group':group,'product':product,
                          'product_profit_before_shared_expenses':bool(product), 'generated_at':timezone.now(),
                          'count':len(output),'page':page,'page_size':50,'results':output[(page-1)*50:page*50]})

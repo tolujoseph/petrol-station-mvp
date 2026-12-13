@@ -117,7 +117,8 @@ def calculate(station, day, op, fin, physical):
         expenses = op_exp+non_sales if op_exp is not None and non_sales is not None and not unresolved else None
         diff_e = expected-accounted if expected is not None and accounted is not None else None
         diff_p = pump-accounted if pump is not None and accounted is not None else None
-        tolerance = settings.financial_tolerance if settings else None
+        tolerance = (Decimal(1000) if station.operational_cutover and day >= station.operational_cutover
+                     else settings.financial_tolerance if settings else None)
         rows.append({'product':product, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
           'selling_price':selling_source, 'landing_cost':landing_source, 'settings_id':settings.id if settings else None, 'financial_tolerance':tolerance,
           'expected_revenue':expected, 'pump_revenue':pump, 'accounted_revenue':accounted,
