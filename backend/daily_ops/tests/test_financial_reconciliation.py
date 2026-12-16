@@ -56,13 +56,13 @@ class FinancialReconciliationTests(TestCase):
 
     def test_fields_version_and_security(self):
         url='/api/station/financial-fields/'
-        created=self.client.post(url,{'name':'POS A','classification':'pos_sales'},format='json'); self.assertEqual(created.status_code,201,created.data)
+        created=self.client.post(url,{'effective_from':'2026-01-01','name':'POS A','classification':'pos_sales'},format='json'); self.assertEqual(created.status_code,201,created.data)
         key=created.data['key']
-        changed=self.client.post(url+key+'/',{'name':'POS renamed','classification':'credit_sales','active':False,'expected_revision':created.data['id'],'reason':'Correct configuration'},format='json'); self.assertEqual(changed.status_code,201,changed.data)
+        changed=self.client.post(url+key+'/',{'effective_from':'2026-01-01','name':'POS renamed','classification':'credit_sales','active':False,'expected_revision':created.data['id'],'reason':'Correct configuration'},format='json'); self.assertEqual(changed.status_code,201,changed.data)
         history=self.client.get(url+key+'/').data; self.assertEqual(len(history),2); self.assertEqual(history[1]['classification'],'pos_sales')
         from daily_ops.models import User
         manager=User.objects.create_user(username='fieldmanager',station=self.station,role='manager'); self.client.force_authenticate(manager)
-        self.assertEqual(self.client.post(url,{'name':'Bad','classification':'expense'},format='json').status_code,404)
+        self.assertEqual(self.client.post(url,{'effective_from':'2026-01-01','name':'Bad','classification':'expense'},format='json').status_code,404)
 
     def test_consumption_returns_and_cash_methods(self):
         from daily_ops.models import StageMovement
@@ -85,15 +85,64 @@ class FinancialReconciliationTests(TestCase):
         self.assertEqual(Decimal(data['station']['total_expenses']), Decimal('18500')+300+Decimal('5')*1197)
 
     def test_draft_field_snapshot_remains_after_rename(self):
-        field=self.client.post('/api/station/financial-fields/', {'name':'Provider A','classification':'pos_sales'}, format='json').data
+        field=self.client.post('/api/station/financial-fields/', {'effective_from':'2026-01-01','name':'Provider A','classification':'pos_sales'}, format='json').data
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{},format='json').data
         response=self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'],'financial_facts':[{'field_version':field['id'],'amount':'20'}]},format='json')
         self.assertEqual(response.status_code,200,response.data)
         self.assertEqual(response.data['financial_facts'][0]['classification'],'pos_sales')
-        changed=self.client.post(f'/api/station/financial-fields/{field["key"]}/', {'name':'Renamed','classification':'credit_sales','active':False,'reason':'Correct category','expected_revision':field['id']},format='json')
+        changed=self.client.post(f'/api/station/financial-fields/{field["key"]}/', {'effective_from':'2026-01-01','name':'Renamed','classification':'credit_sales','active':False,'reason':'Correct category','expected_revision':field['id']},format='json')
         self.assertEqual(changed.status_code,201)
         saved=StageFinancialFact.objects.get(revision_id=draft['id'])
         self.assertEqual((saved.classification,saved.field_version.name),('pos_sales','Provider A'))
+
+    def test_effective_field_lifecycle_keeps_each_trading_date_classification(self):
+        fields = '/api/station/financial-fields/'
+        original = self.client.post(fields, {
+            'effective_from': '2026-01-01', 'name': 'Provider', 'classification': 'pos_sales',
+        }, format='json')
+        self.assertEqual(original.status_code, 201, original.data)
+        path = f'{fields}{original.data["key"]}/'
+        previous = original.data
+        versions = [previous]
+        for effective, name, classification, active in [
+            ('2026-02-01', 'Renamed', 'pos_sales', True),
+            ('2026-03-01', 'Renamed', 'credit_sales', True),
+            ('2026-04-01', 'Renamed', 'credit_sales', False),
+            ('2099-01-01', 'Restored', 'credit_sales', True),
+        ]:
+            response = self.client.post(path, {
+                'effective_from': effective, 'name': name, 'classification': classification,
+                'active': active, 'expected_revision': previous['id'], 'reason': 'Lifecycle review',
+            }, format='json')
+            self.assertEqual(response.status_code, 201, response.data)
+            previous = response.data
+            versions.append(previous)
+
+        self.assertEqual(self.client.get(path, {'trading_date': '2025-12-31'}).data, [])
+        for day, version in zip(['2026-01-31', '2026-02-28', '2026-03-31', '2026-12-13', '2099-01-01'], versions, strict=True):
+            self.assertEqual(self.client.get(path, {'trading_date': day}).data[0]['id'], version['id'])
+            draft = self.client.post(f'/api/trading-days/{day}/financial/draft/', {}, format='json').data
+            draft_path = f'/api/stage-revisions/{draft["id"]}/'
+            body = {'expected_version': draft['version'], 'financial_facts': [{'field_version': version['id'], 'amount': '10'}]}
+            patch = self.client.patch(draft_path, body, format='json')
+            self.assertEqual(patch.status_code, 200 if version['active'] else 400, patch.data)
+            if version['active']:
+                self.assertEqual(patch.data['financial_facts'][0]['classification'], version['classification'])
+                wrong = original.data['id'] if version['id'] != original.data['id'] else previous['id']
+                body['expected_version'] = patch.data['version']
+                body['financial_facts'][0]['field_version'] = wrong
+                self.assertEqual(self.client.patch(draft_path, body, format='json').status_code, 400)
+
+        closed = self.client.post('/api/station/accounting-months/2026-01/', {
+            'action': 'close', 'reason': 'Test period verified', 'allow_incomplete': True,
+            'idempotency_key': '173d3812-2ab5-42c5-9600-b0e617dea302',
+        }, format='json')
+        self.assertEqual(closed.status_code, 201, closed.data)
+        blocked = self.client.post(path, {
+            'effective_from': '2026-01-02', 'name': 'Backdated', 'classification': 'pos_sales',
+            'expected_revision': previous['id'], 'reason': 'Backdate request',
+        }, format='json')
+        self.assertEqual(blocked.status_code, 409, blocked.data)
 
     def test_tolerance_boundary_and_station_isolation(self):
         fin=self.prepare(); sales=fin.financial_facts.get(classification='gross_cash_sales')

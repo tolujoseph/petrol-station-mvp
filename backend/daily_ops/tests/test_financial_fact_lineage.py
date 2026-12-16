@@ -21,7 +21,7 @@ class FinancialFactLineageTests(TestCase):
         evidence=self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'financial_fact':str(expense['id']), 'idempotency_key':str(uuid4()), 'image':SimpleUploadedFile('receipt.pdf',b'receipt')},format='multipart')
         self.assertEqual(evidence.status_code,201,evidence.data)
         self.api.force_authenticate(self.owner)
-        configured=self.api.post('/api/station/financial-fields/',{'name':'Customer repayment','classification':'repayment'},format='json'); self.assertEqual(configured.status_code,201)
+        configured=self.api.post('/api/station/financial-fields/',{'effective_from':'2026-02-01','name':'Customer repayment','classification':'repayment'},format='json'); self.assertEqual(configured.status_code,201)
         self.api.force_authenticate(self.manager)
         items=[{'id':row['id'],'amount':row['amount']} for row in rev['financial_facts']]
         items.append({'field_version':configured.data['id'],'amount':'750'})
@@ -47,7 +47,7 @@ class FinancialFactLineageTests(TestCase):
         rev=self.create(stage='financial')
         rev=self.patch(rev,financial_facts=[{'classification':'gross_cash_sales','amount':'5'},{'classification':'actual_remaining_cash','amount':'4'}])
         self.api.force_authenticate(self.owner)
-        field=self.api.post('/api/station/financial-fields/',{'name':'Repayment','classification':'repayment'},format='json').data
+        field=self.api.post('/api/station/financial-fields/',{'effective_from':'2026-02-01','name':'Repayment','classification':'repayment'},format='json').data
         self.api.force_authenticate(self.manager)
         rows=[{'id':x['id'],'amount':x['amount']} for x in rev['financial_facts']]
         rows.extend([{'classification':'expense','amount':'1','payment_method':'cash'}, {'field_version':field['id'],'amount':'2'}])

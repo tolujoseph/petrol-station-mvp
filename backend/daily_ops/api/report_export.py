@@ -87,6 +87,16 @@ class PeriodReportExportView(APIView):
                 for name,value in period['metrics'].items():
                     rows.append([period['period'],name,str(value['complete']),value['total'] if value['total'] is not None else 'unavailable',
                                  value['known_subtotal'] if value['known_subtotal'] is not None else 'unavailable',value['known_days'],value['expected_days']])
+            if any(period.get('source_coverage') for period in report['results']):
+                rows.append(['Period', 'Metric', 'Source', 'Basis', 'Known subtotal',
+                             'Available days', 'Expected days', 'Completeness', 'Comparability'])
+            for period in report['results']:
+                for name, coverage in period.get('source_coverage', {}).items():
+                    for series in coverage['series']:
+                        rows.append([period['period'], name, series['source'], series['basis'],
+                                     series['known_subtotal'], series['available'], coverage['expected'],
+                                     'Complete' if coverage['complete'] else 'Partial',
+                                     'Comparable' if coverage['comparable'] else 'Separate bases'])
         elif report_type=='inventory':
             from .physical import InventoryView
             if request.query_params.get('start') or request.query_params.get('end'):

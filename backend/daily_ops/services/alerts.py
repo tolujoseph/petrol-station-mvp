@@ -11,6 +11,8 @@ from .stage_deadlines import submission_deadline
 def detected_conditions(station, day):
     from ..api.banking import reconciliation
     from ..api.financial import pending_reviews
+    if station.operational_cutover and day < station.operational_cutover:
+        return {}, set()
     found = {}
     evaluated = {'missing_submission', 'calculation_failure', 'correction_review'}
     def add(kind, subject='', **details):
@@ -35,7 +37,10 @@ def detected_conditions(station, day):
             evaluated.update(physical_kinds - {'low_inventory'})
             if all(t.get('low_stock') is not None for t in payload.get('tank_groups',[])):
                 evaluated.add('low_inventory')
-        for tank in payload.get('tank_groups',[]):
+        tanks = payload.get('tank_groups', [])
+        if station.operational_cutover and tanks and all(tank.get('raw_within_tolerance') is not None for tank in tanks):
+            evaluated.add('raw_physical')
+        for tank in tanks:
             subject=tank.get('tank')
             if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),tolerance=tank.get('physical_tolerance'))
             if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
@@ -58,10 +63,12 @@ def detected_conditions(station, day):
         if cash is not None and Decimal(str(cash)) != 0: add('cash','',result_id=financial.id,difference=cash)
     for review in pending_reviews(station,day):
         add('correction_review',review['id'],review_id=review['id'])
-    bank,_=reconciliation(station,day)
-    if bank['expected_deposit'] is not None and bank['discrepancy'] is not None:
-        evaluated.add('banking')
-        if Decimal(bank['discrepancy']) != 0: add('banking','',status=bank['status'],difference=bank['discrepancy'])
+    if not station.operational_cutover:
+        bank, _ = reconciliation(station, day)
+        if bank['expected_deposit'] is not None and bank['discrepancy'] is not None:
+            evaluated.add('banking')
+            if Decimal(bank['discrepancy']) != 0:
+                add('banking', '', status=bank['status'], difference=bank['discrepancy'])
     return found, evaluated
 
 
@@ -81,7 +88,7 @@ def refresh_day_for_system(station, day):
 def _refresh_day(station, day):
     found,evaluated=detected_conditions(station,day)
     existing={(a.kind,a.subject):a for a in OperationalAlert.objects.filter(station=station,trading_date=day)}
-    recipients=list(NotificationRecipient.objects.filter(station=station,active=True))
+    recipients = [] if station.operational_cutover else list(NotificationRecipient.objects.filter(station=station,active=True))
     for key,details in found.items():
         alert=existing.get(key)
         if alert is None:

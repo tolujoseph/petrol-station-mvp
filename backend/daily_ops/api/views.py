@@ -120,9 +120,9 @@ class AuthorizedStationsView(APIView):
             organization__memberships__user=user, organization__memberships__active=True,
             organization__memberships__role=user.role, assignments__user=user,
             assignments__active=True, assignments__role=user.role).distinct()
-        rows = list(assigned.order_by('id').values('id','name','organization_id'))
+        rows = list(assigned.order_by('id').values('id','name','organization_id','operational_cutover'))
         if user.station_id and user.station.organization_id is None:
-            rows.append({'id':user.station_id,'name':user.station.name,'organization_id':None})
+            rows.append({'id':user.station_id,'name':user.station.name,'organization_id':None,'operational_cutover':user.station.operational_cutover})
         return Response({'stations':rows})
 
 

@@ -55,7 +55,7 @@ class InventoryView(APIView):
         output = []
         for tank in Tank.objects.filter(station=station).order_by('id'):
             reading = StageReading.objects.filter(tank=tank, revision__in=official).select_related('revision__day').order_by('-revision__day__trading_date', '-id').first()
-            legacy = (TankReading.objects.filter(tank=tank, daily_entry_id__in=official_daily_entry_ids(station), daily_entry__entry_date__lte=today)
+            legacy = None if station.operational_cutover else (TankReading.objects.filter(tank=tank, daily_entry_id__in=official_daily_entry_ids(station), daily_entry__entry_date__lte=today)
                       .exclude(daily_entry__entry_date__in=superseded).select_related('daily_entry')
                       .order_by('-daily_entry__entry_date', '-id').first())
             use_legacy = bool(legacy and (not reading or legacy.daily_entry.entry_date > reading.revision.day.trading_date))

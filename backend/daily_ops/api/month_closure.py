@@ -34,7 +34,7 @@ def inspection(station, month):
     physical = {r.trading_date:r for r in PhysicalCalculation.objects.filter(station=station, trading_date__range=(month,end), current=True)}
     financial = {r.trading_date:r for r in FinancialCalculation.objects.filter(station=station, trading_date__range=(month,end), current=True)}
     outstanding, incomplete, discrepancies = [], [], []
-    for day in inclusive_dates(month, end):
+    for day in inclusive_dates(max(month, station.operational_cutover or month), end):
         op, fin = revisions.get((day,'operational')), revisions.get((day,'financial'))
         for stage, rev in [('operational',op),('financial',fin)]:
             if not rev or rev.needs_equipment_review or rev.needs_legacy_review:
@@ -58,9 +58,10 @@ def inspection(station, month):
             cash = f.payload.get('cash',{}).get('cash_discrepancy')
             if cash is not None and Decimal(str(cash)) != 0:
                 discrepancies.append({'trading_date':day.isoformat(),'type':'cash'})
-            bank, _ = reconciliation(station, day)
-            if bank['discrepancy'] is not None and Decimal(bank['discrepancy']) != 0:
-                discrepancies.append({'trading_date':day.isoformat(),'type':'banking'})
+            if not station.operational_cutover:
+                bank, _ = reconciliation(station, day)
+                if bank['discrepancy'] is not None and Decimal(bank['discrepancy']) != 0:
+                    discrepancies.append({'trading_date':day.isoformat(),'type':'banking'})
         for review in pending_reviews(station, day):
             discrepancies.append({'trading_date':day.isoformat(),'type':'financial_review','review':review['id']})
     return {'outstanding_submissions':outstanding,'incomplete_calculations':incomplete,'discrepancies':discrepancies,
@@ -82,7 +83,7 @@ class MonthClosureView(APIView):
         last = AccountingMonthEvent.objects.filter(station=station,month=month).order_by('-id').first()
         events = AccountingMonthEvent.objects.filter(station=station,month=month).order_by('-id').values('id','action','reason','actor_id','recorded_at','conditions')
         return Response({'month':month.isoformat()[:7], 'closed':bool(last and last.action=='close'),
-                         'inspection':inspection(station,month), 'events':list(events)})
+                         'closure_disabled': bool(station.operational_cutover), 'inspection':inspection(station,month), 'events':list(events)})
 
     def post(self, request, month):
         station, month = station_for(request.user, request=request, write=True), month_date(month)
@@ -90,7 +91,9 @@ class MonthClosureView(APIView):
         data=form.validated_data
         fingerprint=hashlib.sha256(json.dumps({'month':month.isoformat(),'action':data['action'],'reason':data['reason'],'allow_incomplete':data['allow_incomplete']},sort_keys=True,separators=(',',':')).encode()).hexdigest()
         with transaction.atomic():
-            lock_authorized_station(request, station, write=True)
+            station = lock_authorized_station(request, station, write=True)
+            if station.operational_cutover and data['action'] == 'close':
+                raise serializers.ValidationError({'action': 'Month closure is disabled for the pilot.'})
             existing=AccountingMonthEvent.objects.filter(station=station,request_key=data['idempotency_key']).first()
             if existing:
                 if existing.actor_id != request.user.id or existing.fingerprint != fingerprint:

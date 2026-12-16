@@ -98,6 +98,10 @@ def reconcile_physical_volume(
     }
 
 
+def calibration_volume(sales_volume: Decimal, calibration_rate: Decimal) -> Decimal:
+    return sales_volume * calibration_rate
+
+
 def calculate_expected_sales_volume(
     tank_movement: Decimal,
     adjustment_divisor: Decimal,
@@ -207,3 +211,10 @@ def calculate_net_profit(
     expenses: Decimal,
 ) -> Decimal:
     return gross_profit - expenses
+
+
+def chargeable_pump_volume(raw, returned, through):
+    """Apply physically attributed deductions to raw metered volume."""
+    if returned + through > raw:
+        raise ValueError('Returned and pump-consumed fuel exceeds pump movement.')
+    return raw - returned - through

@@ -60,9 +60,9 @@ class FinancialAcceptanceTests(TestCase):
         fields='/api/station/financial-fields/'
         for value in ({'name':'missing'}, {'name':'null','classification':None}, {'name':'bad','classification':'not-a-kind'}, {'name':'wrong','classification':['pos_sales']}):
             self.assertEqual(self.client.post(fields,value,format='json').status_code,400)
-        repayment=self.client.post(fields,{'name':'Repayment','classification':'repayment'},format='json').data
-        cash=self.client.post(fields,{'name':'Cash','classification':'gross_cash_sales'},format='json').data
-        remaining=self.client.post(fields,{'name':'Remaining','classification':'actual_remaining_cash'},format='json').data
+        repayment=self.client.post(fields,{'effective_from':'2026-01-01','name':'Repayment','classification':'repayment'},format='json').data
+        cash=self.client.post(fields,{'effective_from':'2026-01-01','name':'Cash','classification':'gross_cash_sales'},format='json').data
+        remaining=self.client.post(fields,{'effective_from':'2026-01-01','name':'Remaining','classification':'actual_remaining_cash'},format='json').data
         manager=User.objects.create_user(username='audited-manager',station=self.station,role='manager'); self.client.force_authenticate(manager)
         day='/api/trading-days/2026-01-01/financial/draft/'
         rev=self.client.post(day,{},format='json').data; url=f'/api/stage-revisions/{rev["id"]}/'
@@ -74,7 +74,7 @@ class FinancialAcceptanceTests(TestCase):
         self.assertEqual(self.client.patch(url,{'expected_version':saved.data['version'],'financial_facts':[{'classification':'pos_sales','amount':'200'}]},format='json').status_code,400)
         self.assertEqual(self.client.put(url,{},format='json').status_code,405)
         self.client.force_authenticate(self.user)
-        changed=self.client.post(fields+repayment['key']+'/',{'name':'Repayment hidden','classification':'repayment','active':False,'expected_revision':repayment['id'],'reason':'Hide'},format='json'); self.assertEqual(changed.status_code,201)
+        changed=self.client.post(fields+repayment['key']+'/',{'effective_from':'2026-01-01','name':'Repayment hidden','classification':'repayment','active':False,'expected_revision':repayment['id'],'reason':'Hide'},format='json'); self.assertEqual(changed.status_code,201)
         self.client.force_authenticate(manager)
         hidden_attempt=[{'field_version':repayment['id'],'amount':'200'}]
         self.assertEqual(self.client.patch(url,{'expected_version':saved.data['version'],'financial_facts':hidden_attempt},format='json').status_code,400)
@@ -90,7 +90,7 @@ class FinancialAcceptanceTests(TestCase):
         corrected=self.client.post(f'/api/stage-revisions/{correction.data["id"]}/submit/',{'expected_version':correction.data['version']},format='json')
         self.assertEqual(corrected.status_code,200,corrected.data)
         self.client.force_authenticate(self.user)
-        restored=self.client.post(fields+repayment['key']+'/',{'name':'Corrected POS','classification':'pos_sales','active':True,'expected_revision':changed.data['id'],'reason':'Owner corrected field'},format='json')
+        restored=self.client.post(fields+repayment['key']+'/',{'effective_from':'2026-01-01','name':'Corrected POS','classification':'pos_sales','active':True,'expected_revision':changed.data['id'],'reason':'Owner corrected field'},format='json')
         self.assertEqual(restored.status_code,201,restored.data)
         owner_draft=self.client.post(day,{'reason':'Correct recorded classification','expected_official_revision':correction.data['id']},format='json')
         self.assertEqual(owner_draft.status_code,201,owner_draft.data)

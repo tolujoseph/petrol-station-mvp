@@ -40,6 +40,109 @@ class PostgreSQLWorkflowConcurrencyTests(TransactionTestCase):
             futures=[pool.submit(invoke,body) for body in bodies]
             return [future.result(timeout=40) for future in futures]
 
+    def test_concurrent_dated_financial_field_updates(self):
+        fields = '/api/station/financial-fields/'
+        created = self.client.post(fields, {
+            'name': 'Provider', 'classification': 'pos_sales', 'effective_from': '2026-01-01',
+        }, format='json').data
+        path = f'{fields}{created["key"]}/'
+        change = {'expected_revision': created['id'], 'reason': 'Change provider configuration',
+                  'classification': 'credit_sales', 'effective_from': '2026-12-01'}
+        results = self.concurrent_posts(path, [dict(change, name='First'), dict(change, name='Second')])
+        self.assertEqual(sorted(status for status, _ in results), [201, 400], results)
+        winner = next(data for status, data in results if status == 201)
+        self.assertEqual(self.client.get(path, {'trading_date': '2026-11-30'}).data[0]['id'], created['id'])
+        self.assertEqual(self.client.get(path, {'trading_date': '2026-12-01'}).data[0]['id'], winner['id'])
+
+    def test_reading_change_and_evidence_are_serialized_in_both_orders(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from daily_ops.models import EquipmentSnapshot, StageEvidence, Tank
+        from daily_ops.tests.test_stages_api import PNG
+
+        tank = Tank.objects.create(station=self.station, label='Release tank', product_type='PMS')
+        EquipmentSnapshot.objects.create(station=self.station, effective_from='2026-01-01',
+                                         recorded_by=self.owner, tank_ids=[tank.id], nozzle_ids=[])
+
+        def ordered(first, second):
+            reached = Event()
+
+            def before_lock(request, station):
+                reached.set()
+                return lock_authorized_station(request, station)
+
+            def invoke():
+                api = APIClient()
+                api.force_authenticate(self.owner)
+                try:
+                    return second(api)
+                finally:
+                    close_old_connections()
+
+            with patch('daily_ops.api.stages.lock_authorized_station', side_effect=before_lock):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with transaction.atomic():
+                        self.station_lock()
+                        pending = pool.submit(invoke)
+                        self.assertTrue(reached.wait(15))
+                        first_result = first(self.client)
+                    return first_result, pending.result(timeout=20)
+
+        for day, upload_first in [('2026-01-02', True), ('2026-01-03', False)]:
+            with self.subTest(upload_first=upload_first):
+                draft = self.client.post(f'/api/trading-days/{day}/operational/draft/', {}, format='json').data
+                path = f'/api/stage-revisions/{draft["id"]}/'
+                original = self.client.patch(path, {
+                    'expected_version': draft['version'], 'readings': [{'tank': tank.id, 'closing': '100'}],
+                }, format='json').data
+                key = str(uuid4())
+
+                def upload(api, reading=original['readings'][0], key=key):
+                    return api.post(path + 'evidence/', {
+                        'reading': reading['id'], 'reading_revision': reading['closing_revision'], 'idempotency_key': key,
+                        'image': SimpleUploadedFile('meter.png', PNG, content_type='image/png'),
+                    }, format='multipart')
+
+                def edit(api):
+                    return api.patch(path, {
+                        'expected_version': original['version'], 'readings': [{'tank': tank.id, 'closing': '200'}],
+                    }, format='json')
+
+                if upload_first:
+                    photo, changed = ordered(upload, edit)
+                    self.assertEqual(photo.status_code, 201, photo.data)
+                    old_photo = StageEvidence.objects.get(pk=photo.data['id'])
+                    self.assertEqual(old_photo.reading_closing, 100)
+                    old_photo.file.storage.delete(old_photo.file.name)
+                else:
+                    changed, photo = ordered(edit, upload)
+                    self.assertEqual(photo.status_code, 409, photo.data)
+                self.assertEqual(changed.status_code, 200, changed.data)
+                reading = changed.data['readings'][0]
+                self.assertEqual(reading['closing'], '200.00')
+                self.assertEqual(reading['current_evidence'], [])
+                self.assertEqual(len(reading['evidence']), int(upload_first))
+                self.assertEqual(upload(self.client).status_code, 409)
+
+                def submit(api):
+                    return api.post(path + 'submit/', {'expected_version': changed.data['version']}, format='json')
+
+                def retake(api):
+                    return upload(api, reading, new_key)
+
+                new_key = str(uuid4())
+                if upload_first:
+                    failed_submit, fresh = ordered(submit, retake)
+                    self.assertEqual(failed_submit.status_code, 400, failed_submit.data)
+                    official = submit(self.client)
+                else:
+                    fresh, official = ordered(retake, submit)
+                self.assertEqual(fresh.status_code, 201, fresh.data)
+                self.assertEqual(official.status_code, 200, official.data)
+                self.assertEqual(official.data['readings'][0]['current_evidence'], [fresh.data['id']])
+                if upload_first:
+                    self.assertEqual(old_photo.recoveries.get().action, 'historical_missing')
+                self.assertEqual(retake(self.client).data, {'id': fresh.data['id'], 'replayed': True})
+
     def test_duplicate_deposit_key_and_allocation_are_serialized(self):
         body={'idempotency_key':str(uuid4()),'deposit_date':'2026-01-02','amount':'100',
               'allocations':[{'trading_date':'2026-01-01','amount':'100'}]}

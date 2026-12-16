@@ -6,6 +6,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from ..models import FinancialCalculation, FinancialFieldVersion, FinancialCorrectionReview
 from ..services.financial import calculate_day
+from ..services.financial_fields import applicable_fields, publish_field_version
+from ..services.month_closure import require_open
+from .business_dates import BusinessDateField
 from ..services.financial_review import review_detail
 from .foundation import lock_authorized_station, station_for, query_date
 from .stages import FinancialInput
@@ -81,6 +84,7 @@ class FinancialView(APIView):
 
 
 class FieldInput(serializers.Serializer):
+    effective_from = BusinessDateField()
     name = serializers.CharField(max_length=120)
     classification = serializers.ChoiceField(choices=FinancialInput().fields['classification'].choices, required=True)
     active = serializers.BooleanField(default=True)
@@ -89,7 +93,7 @@ class FieldInput(serializers.Serializer):
 
 
 def field_detail(obj):
-    return {'id':obj.id,'key':str(obj.key),'name':obj.name,'classification':obj.classification,'active':obj.active,'current':obj.current,'supersedes':obj.supersedes_id,'reason':obj.reason,'created_by':obj.created_by_id,'created_at':obj.created_at}
+    return {'id':obj.id,'key':str(obj.key),'name':obj.name,'classification':obj.classification,'active':obj.active,'effective_from':obj.effective_from,'current':obj.current,'supersedes':obj.supersedes_id,'reason':obj.reason,'created_by':obj.created_by_id,'created_at':obj.created_at}
 
 
 class FinancialFieldView(APIView):
@@ -97,22 +101,30 @@ class FinancialFieldView(APIView):
     def get(self, request, key=None):
         station = station_for(request.user, request=request)
         rows = FinancialFieldVersion.objects.filter(station=station)
-        if key: rows = rows.filter(key=key)
-        elif request.query_params.get('history') != 'true': rows = rows.filter(current=True)
+        trading_date = request.query_params.get('trading_date')
+        if trading_date is not None:
+            rows = applicable_fields(station, query_date(trading_date, 'trading_date'))
+        elif not key and request.query_params.get('history') != 'true':
+            rows = rows.filter(current=True)
+        if key:
+            rows = rows.filter(key=key)
         return Response([field_detail(r) for r in rows.order_by('-id')])
     def post(self, request, key=None):
         station = station_for(request.user, request=request, write=True)
         inp = FieldInput(data=request.data); inp.is_valid(raise_exception=True); values = inp.validated_data
         with transaction.atomic():
-            lock_authorized_station(request, station)
+            lock_authorized_station(request, station, write=True)
+            require_open(station, values['effective_from'], onward=True)
             previous = FinancialFieldVersion.objects.filter(station=station,key=key,current=True).first() if key else None
             if key and not previous: raise Http404
             if previous:
                 if values.get('expected_revision') != previous.id or not values.get('reason','').strip():
                     raise serializers.ValidationError({'detail':'A current expected_revision and reason are required.'})
-                previous.current=False; previous.save(update_fields=['current'])
-            elif values.get('expected_revision'): raise serializers.ValidationError({'expected_revision':'No current revision exists.'})
-            kwargs = {'station':station,'created_by':request.user,'name':values['name'],'classification':values['classification'],'active':values['active'],'reason':values.get('reason',''),'supersedes':previous}
-            if previous: kwargs['key']=previous.key
-            obj=FinancialFieldVersion.objects.create(**kwargs)
+            elif values.get('expected_revision'):
+                raise serializers.ValidationError({'expected_revision': 'No current revision exists.'})
+            obj = publish_field_version(
+                station, request.user, previous=previous, effective_from=values['effective_from'],
+                name=values['name'], classification=values['classification'], active=values['active'],
+                reason=values.get('reason', ''),
+            )
         return Response(field_detail(obj),status=201)
