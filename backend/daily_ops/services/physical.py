@@ -149,7 +149,7 @@ def calculate(revision):
         item = {'nozzle': r.nozzle_id, 'pump': r.nozzle.pump_id, 'reading': r.id, 'opening': r.opening,
                 'closing': r.closing, 'opening_derived': hasattr(r, '_opening_invalidated'), 'opening_source': r.opening_source_id, 'legacy_tank_reading': r.legacy_tank_reading_id,
                 'verified_opening': r.verified_opening_id, 'mapping': r.mapping_id,
-                'movement': movement, 'status': 'unavailable' if why else 'available', 'reasons': why}
+                'movement': movement, 'lower_confirmed': r.lower_confirmed, 'status': 'unavailable' if why else 'available', 'reasons': why}
         nozzles.append(item); by_pump[r.nozzle.pump_id].append((r, item))
     for pump_id, group in by_pump.items():
         mapping_ids = {r.mapping_id for r, _ in group}

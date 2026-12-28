@@ -45,15 +45,19 @@ def misdated_replacement(row):
 
 
 def reject_backwards_meters(readings):
-    """A nozzle meter only counts up, so a lower closing is a misreading or another meter (R09)."""
+    """A nozzle meter only counts up, so a lower closing is a misreading or another meter (R09).
+
+    The manager is asked once. A reading they say is right is accepted: the fuel check
+    stays unavailable and the owner is told, so nothing waits for the owner.
+    """
     found = []
     for row in readings:
-        if row.nozzle_id and row.opening is not None and row.closing < row.opening:
+        if row.nozzle_id and row.opening is not None and row.closing < row.opening and not row.lower_confirmed:
             pump, nozzle = row.nozzle.pump.label, row.nozzle.label
             found.append({'reading': row.id, 'nozzle': row.nozzle_id, 'pump': row.nozzle.pump_id,
                           'opening': str(row.opening), 'closing': str(row.closing),
                           'message': f'Pump {pump}, nozzle {nozzle}: the closing meter reading {row.closing:,.2f} is lower than the opening reading '
-                                     f'{row.opening:,.2f}. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.{misdated_replacement(row)}'})
+                                     f'{row.opening:,.2f}. Check the reading. If it is what the meter shows, say that it is right and send again.{misdated_replacement(row)}'})
     if found:
         raise MeterBelowOpening(found)
 
@@ -134,7 +138,7 @@ def impossible_fuel(revision):
     unmapped, tanks, pumps = set(), {}, {}
     for row in revision.readings.filter(nozzle__isnull=False).select_related('mapping__tank', 'nozzle__pump'):
         if row.mapping_id:
-            pumped.setdefault(row.mapping.tank_id, []).append(row.closing - row.opening if row.opening is not None else None)
+            pumped.setdefault(row.mapping.tank_id, []).append(row.closing - row.opening if row.opening is not None and row.closing >= row.opening else None)
             tanks[row.mapping.tank_id] = row.mapping.tank
             pumps[row.nozzle.pump_id] = row.mapping.tank_id
         else:

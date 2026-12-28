@@ -4,13 +4,13 @@ from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from ..models import FinancialCalculation, FinancialFieldVersion, FinancialCorrectionReview
+from ..models import FinancialCalculation, FinancialFieldVersion, FinancialCorrectionReview, User
 from ..services.financial import calculate_day
 from ..services.financial_fields import applicable_fields, publish_field_version
 from ..services.month_closure import require_open
 from .business_dates import BusinessDateField
 from ..services.financial_review import review_detail
-from .foundation import lock_authorized_station, station_for, query_date
+from .foundation import lock_authorized_station, station_for, query_date, viewer_station
 from .stages import FinancialInput
 
 
@@ -71,7 +71,7 @@ class FinancialCorrectionReviewView(APIView):
 class FinancialView(APIView):
     permission_classes = [IsAuthenticated]
     def get(self, request, trading_date):
-        station, day = station_for(request.user, request=request), query_date(trading_date)
+        station, day = viewer_station(request), query_date(trading_date)
         rows = FinancialCalculation.objects.filter(station=station, trading_date=day).order_by('-id')
         if request.query_params.get('history') == 'true': return Response([detail(r) for r in rows])
         row = rows.filter(current=True).first()
@@ -80,6 +80,9 @@ class FinancialView(APIView):
         station, day = station_for(request.user, request=request), query_date(trading_date)
         try: row, created = calculate_day(station, day, request.user)
         except ValueError as exc: raise serializers.ValidationError({'detail':str(exc)})
+        if request.user.role == User.Role.MANAGER:
+            # The result holds expected sales, which a manager must not see.
+            return Response({'id': row.id, 'trading_date': row.trading_date, 'status': row.status}, status=201 if created else 200)
         return Response(detail(row), status=201 if created else 200)
 
 

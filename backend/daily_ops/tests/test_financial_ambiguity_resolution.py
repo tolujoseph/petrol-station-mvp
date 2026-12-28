@@ -62,6 +62,7 @@ class FinancialAmbiguityResolutionTests(TestCase):
         excluded=next(f for f in draft.data['financial_facts'] if f['source_fact_id']==response.data['decisions'][0]['result_fact_id'])
         self.assertEqual(excluded['financial_effect'],'excluded'); self.assertFalse(excluded['lineage_ambiguous'])
         self.assertEqual(self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':answered['version']},format='json').status_code,200)
+        self.client.force_authenticate(self.user)
         after=self.client.post(self.calc).data; self.assertEqual(Decimal(after['station']['expected_net_profit']),70195)
 
     def test_sales_and_expense_dependencies_and_partial_then_combined_resolution(self):

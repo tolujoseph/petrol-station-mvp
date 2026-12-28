@@ -78,9 +78,9 @@ Record the capacity of every tank before the first pilot day. Without it an impo
 tank reading or delivery cannot be told from a real one, and the owner sees
 `tank_capacity_missing` for that tank each day.
 
-### Do not reverse migrations 0072 to 0074
+### Do not reverse migrations 0072 to 0075
 
-Reversing 0074 deletes the record of withdrawn meter replacements, so withdrawn ones
+Reversing 0075 deletes managers' confirmations of a lower meter reading. Reversing 0074 deletes the record of withdrawn meter replacements, so withdrawn ones
 would apply again. Reversing below 0072 also deletes the "none" and "Not sure" answers
 and the replaced-meter marks. If the database must go back, restore the backup taken
 before the migration instead of reversing it.

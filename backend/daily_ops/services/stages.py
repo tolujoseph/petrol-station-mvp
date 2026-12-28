@@ -94,12 +94,12 @@ def invalidate_after_revision(revision):
         StageRevision.objects.filter(day__station=revision.day.station, day__trading_date__gt=day, stage='operational', status='submitted').update(calculation_status='unavailable', calculation_reason=reason)
 
 
-def capture_equipment_snapshot(station, actor, day):
-    """Record observed configuration from today onwards, never backfill history."""
+def capture_equipment_snapshot(station, actor, day, *, current_sizes=True):
+    """Record the equipment in use. For a past day its size and limits then are unknown, not today's."""
     from ..models import EquipmentSnapshot, Nozzle, Tank
     return EquipmentSnapshot.objects.create(
         station=station, effective_from=day, recorded_by=actor,
         nozzle_ids=list(Nozzle.objects.filter(pump__station=station, pump__active=True, active=True).order_by('id').values_list('id', flat=True)),
         tank_ids=list(Tank.objects.filter(station=station, active=True).order_by('id').values_list('id', flat=True)),
-        tank_capacities={str(t.id): str(t.capacity) if t.capacity is not None else None for t in Tank.objects.filter(station=station, active=True)},
-        tank_thresholds={str(t.id): str(t.low_stock_threshold) if t.low_stock_threshold is not None else None for t in Tank.objects.filter(station=station, active=True)})
+        tank_capacities={str(t.id): str(t.capacity) if t.capacity is not None else None for t in Tank.objects.filter(station=station, active=True)} if current_sizes else {},
+        tank_thresholds={str(t.id): str(t.low_stock_threshold) if t.low_stock_threshold is not None else None for t in Tank.objects.filter(station=station, active=True)} if current_sizes else {})

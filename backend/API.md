@@ -283,19 +283,19 @@ calendar date. Submissions after that instant are accepted and returned as late.
   names the largest movement. `delivery_date` (category `deliveries`) adds `delivery`, a row
   not dated on the trading date. Own use above the tank's depletion is accepted, because the
   tank reading may be the mistake, and is shown to the owner. A delivery or movement for a
-  tank not in use that day is refused with a `deliveries` or `movements` error telling the
-  manager to ask the owner to put the tank in use and to keep the entry. Publishing a proposal
-  does not refuse it; the owner sees it in `attention`. `movement_exceeds_meter` names the
+  tank not in use that day is accepted and shown to the owner in `attention`. `movement_exceeds_meter` names the
   tank to use when a pump now draws from another one, and is skipped while a pump of that
   fuel has no tank mapping. Missing cash sales or counted cash
   keep their existing `financial_facts` error. A correction of an older record
   must be answered too. Publishing a proposal does not ask again, because a
   proposal cannot be edited; its gaps appear in `incomplete`.
   A nozzle closing below its opening is refused with 400, for first records,
-  corrections, proposals and their publication:
+  corrections, proposals and their publication, unless its reading was saved with
+  `lower_confirmed: true` (the pump really shows it). A new closing clears that flag, no
+  sales are proved from the reading, and the owner gets a `meter_lower` finding:
 
   ```json
-  {"detail": "Pump 1, nozzle A: the closing meter reading 499.00 is lower than the opening reading 500.00. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.",
+  {"detail": "Pump 1, nozzle A: the closing meter reading 499.00 is lower than the opening reading 500.00. Check the reading. If it is what the meter shows, say that it is right and send again.",
    "meters_below_opening": [{"reading": 7, "nozzle": 12, "pump": 3, "opening": "500.00", "closing": "499.00", "message": "Pump 1, nozzle A: ..."}]}
   ```
 

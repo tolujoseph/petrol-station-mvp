@@ -84,7 +84,7 @@ class BankEvidenceDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_id):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         evidence = BankDepositEvidence.objects.filter(pk=evidence_id, deposit__station=station).first()
         if not evidence: raise Http404
         name = verify_stored_evidence(evidence)

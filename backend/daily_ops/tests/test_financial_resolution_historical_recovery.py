@@ -49,12 +49,13 @@ class HistoricalResolutionRecoveryTests(TestCase):
         self.assertEqual(price.status_code,201,price.data)
         later=self.later_correction(record.revision_id,manager,810000)
         latest=self.later_correction(later,manager,820000)
+        self.client.force_authenticate(self.user)
         official=self.client.post(self.calculation); self.assertEqual(official.status_code,200,official.data)  # Already calculated.
         current_id=official.data['id']; self.assertEqual(official.data['financial_revision'],latest)
         self.assertEqual(Decimal(official.data['station']['accounted_revenue']),820000)
         self.assertEqual(Decimal(official.data['products'][0]['selling_price']['amount']),1300)
         endpoint=f'/api/station/financial-ambiguity-resolutions/{record.id}/recover-impact/'
-        self.assertEqual(self.client.post(endpoint,{},format='json').status_code,404)
+        self.client.force_authenticate(manager); self.assertEqual(self.client.post(endpoint,{},format='json').status_code,404)
         other=Station.objects.create(name='Foreign station'); foreign=User.objects.create_user(username='foreign-impact',station=other,role='owner')
         self.client.force_authenticate(foreign); self.assertEqual(self.client.post(endpoint,{},format='json').status_code,404)
         self.client.force_authenticate(self.user)

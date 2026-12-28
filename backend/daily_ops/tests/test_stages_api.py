@@ -85,7 +85,9 @@ class StageAPITests(TestCase):
         fin = self.submit(fin)
         self.assertEqual(len(fin['financial_facts']), 5)
         self.assertEqual(self.api.get('/api/trading-days/2026-02-01/').data['stages']['financial']['state'], 'submitted')
+        self.api.force_authenticate(self.owner)
         report = self.api.get('/api/reports/daily-results/', {'date':'2026-02-01'}).data
+        self.api.force_authenticate(self.manager)
         self.assertFalse(report['completeness']['totals_complete'])
         self.assertEqual(report['completeness']['unavailable_calculation_days'], 1)
         self.assertEqual(report['completeness']['unavailable_calculations'][0]['stage_revisions'], {'operational':first['id'], 'financial':fin['id']})
@@ -201,7 +203,9 @@ class StageAPITests(TestCase):
         self.assertFalse(tank_reading['opening_gap'])
         old_same_day = DailyEntry.objects.create(station=self.station, manager=self.manager, entry_date='2026-02-01', status='submitted', submitted_at=timezone.now(), calculation_status='available')
         DailyResult.objects.create(daily_entry=old_same_day, pump_volume='99')
+        self.api.force_authenticate(self.owner)
         report = self.api.get('/api/reports/daily-results/', {'date':'2026-02-01'}).data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(report['results'], [])
         self.assertFalse(report['completeness']['totals_complete'])
         self.assertEqual(report['completeness']['submitted_trading_days'], 1)
@@ -227,6 +231,17 @@ class StageAPITests(TestCase):
         submitted = self.submit(rev)
         self.assertTrue(submitted['equipment_applicability_known'])
         self.assertEqual(submitted['equipment_resolution'], resolution.data['id'])
+
+    def test_a_past_day_with_no_saved_list_uses_the_equipment_there_now(self):
+        from daily_ops.models import EquipmentSnapshot
+        EquipmentSnapshot.objects.all().delete()
+        rev = self.patch(self.create(), confirmed_none=['deliveries'], readings=[{'nozzle': self.nozzle.pk, 'closing': '8'}, {'tank': self.tank.pk, 'closing': '9'}])
+        for row in rev['readings']: self.upload(rev, row['id'])
+        self.submit(rev)
+        saved = EquipmentSnapshot.objects.get()
+        self.assertEqual((saved.nozzle_ids, saved.tank_ids, saved.recorded_by), ([self.nozzle.pk], [self.tank.pk], self.manager))
+        # Today's tank size is not claimed for a past day.
+        self.assertEqual((saved.tank_capacities, saved.tank_thresholds), ({}, {}))
 
     def test_duplicate_submission_and_same_key_changed_evidence(self):
         rev = self.create()
@@ -483,7 +498,9 @@ class StageAPITests(TestCase):
         day = self.api.get('/api/trading-days/2026-02-01/').data
         self.assertEqual(day['stages']['operational']['legacy_source'], legacy.id)
         self.assertIsNone(day['stages']['financial']['legacy_source'])
+        self.api.force_authenticate(self.owner)
         report = self.api.get('/api/reports/daily-results/', {'date':'2026-02-01'}).data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(report['completeness']['submitted_trading_days'], 1)
         self.assertFalse(report['completeness']['totals_complete'])
 
@@ -600,7 +617,9 @@ class StageAPITests(TestCase):
         self.assertEqual(state['incomplete_revision'], previous.id)
         self.assertIsNone(state['official_revision'])
         self.assertEqual(self.api.get('/api/trading-days/2026-02-01/operational/official/').status_code, 404)
+        self.api.force_authenticate(self.owner)
         report = self.api.get('/api/reports/daily-results/', {'date':'2026-02-01'}).data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(report['completeness']['unavailable_calculation_days'], 1)
         self.assertIn('equipment review', report['completeness']['unavailable_calculations'][0]['reason'])
         self.api.force_authenticate(self.owner)

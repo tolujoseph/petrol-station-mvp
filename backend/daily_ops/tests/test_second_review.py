@@ -125,11 +125,6 @@ class RefusedFuelTests(ReviewCase):
             with self.subTest(move=move['kind']), transaction.atomic():
                 self.refused(200, movements=[move]); transaction.set_rollback(True)
 
-    def test_tank_not_in_use(self):
-        spare = Tank.objects.create(station=self.station, label='Spare', product_type='PMS')
-        _, answer = self.refused(movements=[{**self.move('generator', '1', False), 'tank': spare.id}])
-        self.assertIn('movements', answer)
-
 
 class DoubtfulMoneyTests(ReviewCase):
     def test_no_single_money_entry_quietens_a_shortage(self):

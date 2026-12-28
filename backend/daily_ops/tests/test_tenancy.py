@@ -54,7 +54,7 @@ class TenancyTests(TestCase):
         self.assertEqual(response.data['station'],self.second.id)
         self.assertEqual(client.get('/api/station/exports/business-audit/?start=2026-01-01&end=2026-01-01',HTTP_X_STATION_ID=str(self.foreign.id)).status_code,404)
 
-    def test_supervisor_can_review_alerts_but_not_operational_data(self):
+    def test_reviewer_can_read_daily_figures_and_change_none(self):
         from daily_ops.models import OperationalAlert
         supervisor=User.objects.create_user(username='tenant-supervisor',password='test-password',station=self.first,role='supervisor')
         OrganizationMembership.objects.create(organization=self.org,user=supervisor,role='supervisor')
@@ -66,8 +66,17 @@ class TenancyTests(TestCase):
         from uuid import uuid4
         review={'action':'acknowledge','reason':'Reviewed','idempotency_key':str(uuid4())}
         self.assertEqual(client.post(f'/api/station/alerts/{alert.id}/review/',review,format='json').status_code,201)
-        self.assertEqual(client.get('/api/station/inventory/').status_code,404)
-        self.assertEqual(client.get('/api/station/notification-recipients/').status_code,404)
+        day='/api/trading-days/2026-01-01/'
+        for path in ('/api/station/inventory/',day,day+'physical/',day+'financial-reconciliation/','/api/station/bank-deposits/','/api/station/equipment/tanks/',
+                     '/api/station/oversight/daily/?start=2026-01-01&end=2026-01-01','/api/station/reports/periods/?start=2026-01-01&end=2026-01-01'):
+            with self.subTest(path): self.assertEqual(client.get(path).status_code,200)
+        for path in ('/api/station/notification-recipients/','/api/station/exports/business-audit/?start=2026-01-01&end=2026-01-01'):
+            with self.subTest(path): self.assertEqual(client.get(path).status_code,404)
+        for path in (day+'physical/',day+'financial-reconciliation/',day+'operational/draft/',day+'equipment-resolution/','/api/station/bank-deposits/',
+                     '/api/station/equipment/tanks/','/api/station/prices/','/api/station/openings/','/api/station/recalculate/'):
+            with self.subTest(path): self.assertEqual(client.post(path,{},format='json').status_code,404)
+        # Another station stays closed.
+        self.assertEqual(client.get('/api/station/inventory/',HTTP_X_STATION_ID=str(self.second.id)).status_code,404)
 
     def test_access_changes_revoke_session_and_inactive_account_is_rejected(self):
         assignment=StationAssignment.objects.get(station=self.second,user=self.owner)

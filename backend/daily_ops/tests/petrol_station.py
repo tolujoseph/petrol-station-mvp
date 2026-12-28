@@ -5,6 +5,7 @@ Nozzles 1,000 to 3,600 and 500 to 2,700: 4,800 L pumped. A generator took 50 L
 straight from the tank. Selling N900, landing N800, calibration 0.0425.
 Cash 2,000,000, POS 1,800,000, transfer 480,000, cash expense 30,000, counted 1,965,000.
 """
+from rest_framework.test import APIClient
 from daily_ops.models import (EquipmentSnapshot, Nozzle, ProductPrice, ProductReconciliationSettings, StageRevision,
                               VerifiedOpening)
 from daily_ops.tests import test_stages_api
@@ -70,7 +71,9 @@ class PetrolStation:
                                 {'classification': 'actual_remaining_cash', 'amount': counted}, *extra], none)
 
     def result(self, day=DAY, kind='financial-reconciliation', **params):
-        return self.api.get(f'/api/trading-days/{day}/{kind}/', params).data
+        # Managers cannot read results that hold expected sales, so read as the owner.
+        viewer = APIClient(); viewer.force_authenticate(self.owner)
+        return viewer.get(f'/api/trading-days/{day}/{kind}/', params).data
 
     def physical(self, day=DAY):
         return self.result(day, 'physical')

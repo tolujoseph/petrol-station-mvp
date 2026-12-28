@@ -39,6 +39,14 @@ def station_for(user, write=False, request=None, review=False):
 
 
 
+def viewer_station(request):
+    """Owners and reviewers may read a station's daily figures. Managers may not."""
+    station = station_for(request.user, request=request, review=True)
+    if request.user.role not in (User.Role.OWNER, User.Role.SUPERVISOR):
+        raise Http404
+    return station
+
+
 def lock_authorized_station(request, station, *, write=False, review=False):
     from ..services.access import lock_station_for_actor
     return lock_station_for_actor(station, request.user, owner_only=write, allow_supervisor=review)
@@ -108,7 +116,7 @@ class EquipmentView(APIView):
     types = {'tanks': (Tank, TankInput), 'pumps': (Pump, PumpInput), 'nozzles': (Nozzle, NozzleInput)}
 
     def get(self, request, kind, pk=None):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         if kind not in self.types:
             raise Http404
         model, serializer = self.types[kind]
@@ -366,6 +374,20 @@ class SettingsInput(serializers.ModelSerializer):
         return attrs
 
 
+def refuse_price_after_submission(station, data):
+    """Once a day's money record is official, only an owner may change its price.
+
+    A first price is not a change, so a manager is never left waiting for one.
+    """
+    from ..services.calculations import resolve_price
+    from ..services.price_history import first_financial_submission
+    day = data['effective_from']
+    current = resolve_price(station, data['product_type'], data['kind'], day)['amount']
+    if current is not None and current != data['amount'] and first_financial_submission(station, day):
+        raise ValidationError({'detail': 'The money record for this day has been sent, so its price can no longer be changed here. '
+                                         'If the price is wrong, tell the owner. Only the owner can change it now.'})
+
+
 class VersionedSettingsView(APIView):
     permission_classes = [IsAuthenticated]
     model = None
@@ -394,6 +416,8 @@ class VersionedSettingsView(APIView):
                 raise ValidationError({'detail': 'Managers may only set today’s selling price.'})
         with transaction.atomic():
             lock_authorized_station(request, station)
+            if self.model is ProductPrice and request.user.role == User.Role.MANAGER:
+                refuse_price_after_submission(station, data)
             if self.model is ProductPrice:
                 previous = ProductPrice.objects.filter(station=station, product_type=data['product_type'], kind=data['kind'], effective_from=data['effective_from'], is_current=True).first()
                 if previous and previous.amount == data['amount']:

@@ -5,12 +5,26 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
-from ..models import PhysicalCalculation, StageReading, Tank, TankReading
+from ..models import PhysicalCalculation, StageReading, Tank, TankReading, User
 from ..services.querysets import official_daily_entry_ids
 from ..services.physical import calculate_day, capacity_for, threshold_for, with_current_thresholds
 from ..services.stages import official_revisions
 from .business_dates import BusinessDateField
 from .foundation import lock_authorized_station, query_date, station_for
+
+
+# Litres the tanks say should have been sold. A manager must not see expected sales.
+EXPECTED_SALES = ('expected_sales_volume', 'adjusted_shortage', 'adjusted_within_tolerance')
+
+
+def without_expected_sales(value):
+    if isinstance(value, dict):
+        return {key: without_expected_sales(item) for key, item in value.items() if key not in EXPECTED_SALES}
+    return [without_expected_sales(item) for item in value] if isinstance(value, list) else value
+
+
+def visible(request, value):
+    return without_expected_sales(value) if request.user.role == User.Role.MANAGER else value
 
 
 def detail(row):
@@ -24,13 +38,13 @@ class PhysicalView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station, day = station_for(request.user, request=request), query_date(trading_date)
+        station, day = station_for(request.user, request=request, review=True), query_date(trading_date)
         rows = PhysicalCalculation.objects.filter(station=station, trading_date=day).order_by('-id')
         if request.query_params.get('history') == 'true':
-            return Response([detail(row) for row in rows])
+            return Response([visible(request, detail(row)) for row in rows])
         row = rows.filter(current=True).first()
         if row:
-            return Response(detail(row))
+            return Response(visible(request, detail(row)))
         submitted = official_revisions(station).filter(stage='operational', day__trading_date=day).exists()
         return Response({'trading_date': day, 'status': 'unavailable', 'totals_complete': False,
                          'reason': 'Physical calculation has not been run or was invalidated.' if submitted else 'No reviewed official operational submission.'})
@@ -41,14 +55,14 @@ class PhysicalView(APIView):
             row, created = calculate_day(station, day, request.user)
         except ValueError as exc:
             raise ValidationError({'detail': str(exc)})
-        return Response(detail(row), status=201 if created else 200)
+        return Response(visible(request, detail(row)), status=201 if created else 200)
 
 
 class InventoryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         today = timezone.localdate(timezone=ZoneInfo('Africa/Lagos'))
         official = official_revisions(station).filter(stage='operational', day__trading_date__lte=today)
         superseded = official_revisions(station, include_unreviewed=True).filter(stage='operational').values('day__trading_date')
@@ -89,7 +103,7 @@ class InventoryView(APIView):
                            'historical_capacity_known': capacity_known,
                            'capacity_exceeded': closing > historical_capacity if closing is not None and historical_capacity is not None else None,
                            'capacity_utilisation': str(closing/tank.capacity) if closing is not None and current_capacity_valid else None,
-                           'physical_result': component,
+                           'physical_result': visible(request, component),
                            'movement_totals_complete': bool(calc and calc.payload.get('totals_complete') and component and component['status'] == 'available'),
                            'movement_incomplete_reasons': movement_reasons})
         products = []

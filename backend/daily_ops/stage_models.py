@@ -73,6 +73,8 @@ class StageReading(models.Model):
     legacy_tank_reading = models.ForeignKey('daily_ops.TankReading', on_delete=models.PROTECT, null=True, related_name='inherited_stage_readings')
     verified_opening = models.ForeignKey('daily_ops.VerifiedOpening', on_delete=models.PROTECT, null=True)
     opening_gap = models.BooleanField(default=False)
+    # The manager looked again and says a closing below the opening is what the meter shows.
+    lower_confirmed = models.BooleanField(default=False, db_default=False)
     mapping = models.ForeignKey('daily_ops.PumpTankMapping', on_delete=models.PROTECT, null=True)
 
     class Meta:

@@ -31,8 +31,8 @@ class ReviewCase(FigureCase):
 
     def recalculate(self, day=DAY):
         for model in (FinancialCalculation, PhysicalCalculation): model.objects.all().delete()
-        self.api.post(f'/api/trading-days/{day}/physical/')
-        return self.api.post(f'/api/trading-days/{day}/financial-reconciliation/').data
+        self.api.post(f'/api/trading-days/{day}/physical/'); self.api.post(f'/api/trading-days/{day}/financial-reconciliation/')
+        return self.result(day)
 
     def add_diesel(self):
         tank = Tank.objects.create(station=self.station, label='Diesel', product_type='AGO')
@@ -98,9 +98,28 @@ class MeterTests(ReviewCase):
         refused = self.send(rev, 400)
         meter, = refused['meters_below_opening']
         self.assertEqual((meter['nozzle'], meter['pump'], meter['opening'], meter['closing']), (self.nozzle.id, self.pump.id, '500.00', '499.00'))
-        for text in (f'Pump {self.pump.label}, nozzle {self.nozzle.label}', '499.00', '500.00', 'Check the reading', 'tell the owner'):
+        for text in (f'Pump {self.pump.label}, nozzle {self.nozzle.label}', '499.00', '500.00', 'Check the reading', 'say that it is right'):
             self.assertIn(text, refused['detail'])
         self.assertEqual(StageRevision.objects.get(pk=rev['id']).status, 'draft')
+
+    def test_a_lower_reading_the_manager_confirms_is_sent_and_told_to_the_owner(self):
+        self.small(tank='900', sold='100')
+        def reading(**extra): return [{'tank': self.tank.id, 'closing': '860'}, {'nozzle': self.nozzle.id, 'closing': '40', **extra}, {'nozzle': self.second.id, 'closing': '0'}]
+        draft = self.patch(self.create(NEXT), confirmed_none=['deliveries'], readings=reading(lower_confirmed=True))
+        # Another number is another question.
+        draft = self.patch(draft, readings=[{**row, 'closing': '41'} if row.get('nozzle') == self.nozzle.id else row for row in reading()])
+        self.assertFalse(any(row['lower_confirmed'] for row in draft['readings']))
+        draft = self.patch(draft, readings=reading(lower_confirmed=True))
+        for row in draft['readings']: self.upload(draft, row['id'])
+        self.send(draft)
+        # No litres are made up while it is unsettled, and the owner is told first.
+        self.assertIsNone(self.physical(NEXT)['tank_groups'][0]['pump_movement'])
+        item, = self.found('meter_lower', NEXT)
+        self.assertEqual((item['severity'], item['nozzle']), ('high', self.nozzle.id)); self.assertIn('The manager checked it', item['message'])
+        # The owner records the new meter afterwards and the sent day works itself out.
+        self.as_owner(); self.opening(meter_replaced=True, reason='Meter head replaced')
+        self.assertEqual(self.found('meter_lower', NEXT), [])
+        self.money_is(self.physical(NEXT)['tank_groups'][0]['raw_difference'], '0')
 
     def test_unchanged_meter_is_accepted(self):
         self.small(tank='1000', sold='0')

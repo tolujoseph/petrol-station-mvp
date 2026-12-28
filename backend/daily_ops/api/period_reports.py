@@ -11,7 +11,7 @@ from ..models import BankAllocation, FinancialCalculation, PhysicalCalculation
 from ..services.physical import raw_basis_applies
 from ..services.stages import official_revisions
 from .business_dates import inclusive_dates
-from .foundation import query_date, station_for
+from .foundation import query_date, viewer_station
 from .historical_projection import historical_days, legacy_days, project_day, project_period
 
 
@@ -114,7 +114,7 @@ class PeriodReportView(APIView):
     permission_classes=[IsAuthenticated]
 
     def get(self,request):
-        station=station_for(request.user,request=request,write=True)
+        station = viewer_station(request)
         station_filter=request.query_params.get('station')
         if station_filter and station_filter != str(station.id): raise Http404
         start,end=query_date(request.query_params.get('start')),query_date(request.query_params.get('end'))

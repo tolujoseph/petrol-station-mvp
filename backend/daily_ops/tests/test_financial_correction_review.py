@@ -34,7 +34,9 @@ class FinancialCorrectionReviewTests(TestCase):
         self.assertEqual(next(x['amount'] for x in flag['original_facts'] if x['classification']=='repayment'),'750.00')
         self.assertEqual(next(x['amount'] for x in flag['corrected_facts'] if x['classification']=='repayment'),'0.00')
         self.assertEqual(next(x['amount'] for x in flag['corrected_facts'] if x['classification']=='pos_sales'),'750.00')
+        self.api.force_authenticate(self.owner)
         result=self.api.post('/api/trading-days/2026-02-01/financial-reconciliation/').data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(result['revenue_review']['id'],flag['id'])
         self.assertEqual(Decimal(result['station']['accounted_revenue']),850)
         self.assertEqual(self.api.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':edited['version']},format='json').status_code,200)
@@ -64,6 +66,7 @@ class FinancialCorrectionReviewTests(TestCase):
         self.assertIsNone(final['revenue_review']); self.assertEqual(FinancialCorrectionReview.objects.count(),1)
         day=self.api.get('/api/trading-days/2026-02-01/').data
         self.assertEqual(day['stages']['financial']['pending_revenue_reviews'],1)
+        self.api.force_authenticate(self.owner)
         calculated=self.api.get('/api/trading-days/2026-02-01/financial-reconciliation/').data
         self.assertEqual(calculated['financial_revision'],final['id']); self.assertEqual(len(calculated['pending_revenue_reviews']),1)
         FinancialCalculation.objects.update(current=False)

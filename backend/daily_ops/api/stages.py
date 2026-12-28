@@ -39,6 +39,7 @@ class ReadingInput(serializers.Serializer):
     nozzle = serializers.IntegerField(required=False, min_value=1)
     tank = serializers.IntegerField(required=False, min_value=1)
     closing = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
+    lower_confirmed = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         if ('nozzle' in attrs) == ('tank' in attrs):
@@ -154,7 +155,7 @@ def detail(rev):
     for row in rev.readings.all().order_by('id'):
         photo = current_reading_photo(row)
         readings.append({'id': row.id, 'nozzle': row.nozzle_id, 'tank': row.tank_id,
-                         'closing': str(row.closing), 'closing_revision': str(row.closing_revision), 'opening': str(row.opening) if row.opening is not None else None,
+                         'closing': str(row.closing), 'closing_revision': str(row.closing_revision), 'lower_confirmed': row.lower_confirmed, 'opening': str(row.opening) if row.opening is not None else None,
                          'opening_source': row.opening_source_id, 'legacy_tank_reading': row.legacy_tank_reading_id, 'verified_opening': row.verified_opening_id,
                          'opening_gap': row.opening_gap, 'opening_is_current': (False if rev.calculation_reason.startswith('Invalidated by') else (True if row.opening is not None else None)), 'mapping': row.mapping_id,
                          'evidence': list(row.evidence.values_list('id', flat=True)),
@@ -213,7 +214,7 @@ class TradingDayView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         day_value = query_date(trading_date)
         day = TradingDay.objects.filter(station=station, trading_date=day_value).first()
         if day is None:
@@ -342,7 +343,8 @@ class RevisionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, revision_id):
-        return Response(detail(authorized_revision(request, revision_id)))
+        station = station_for(request.user, request=request, review=True)
+        return Response(detail(authorized_revision(request, revision_id, station=station)))
 
     def patch(self, request, revision_id):
         serializer = DraftInput(data=request.data)
@@ -370,10 +372,13 @@ class RevisionView(APIView):
                     if not valid:
                         raise ValidationError({'readings': 'Equipment is not in your station.'})
                     row, _ = StageReading.objects.get_or_create(revision=rev, **{kind + '_id': equipment_id}, defaults={'closing': item['closing']})
-                    if row.closing != item['closing']:
+                    changed = row.closing != item['closing']
+                    if changed:
                         row.closing = item['closing']
                         row.closing_revision = uuid.uuid4()
-                        row.save(update_fields=['closing', 'closing_revision'])
+                    # The answer belongs to the number it was given for.
+                    row.lower_confirmed = bool(row.nozzle_id) and item.get('lower_confirmed', row.lower_confirmed and not changed)
+                    row.save(update_fields=['closing', 'closing_revision', 'lower_confirmed'])
                 removed = rev.readings.exclude(id__in=[r.id for r in rev.readings.all() if (('nozzle', r.nozzle_id) if r.nozzle_id else ('tank', r.tank_id)) in seen])
                 if removed.filter(evidence__isnull=False).exists():
                     raise ValidationError({'readings': 'Readings with evidence cannot be removed.'})
@@ -542,11 +547,13 @@ class SubmissionView(APIView):
                 from ..services.stage_deadlines import LAGOS
                 today = timezone.localdate(timezone=LAGOS)
                 snapshot = EquipmentSnapshot.objects.filter(station=station, effective_from__lte=rev.day.trading_date).order_by('-effective_from', '-id').first()
-                if rev.day.trading_date == today and snapshot is None:
-                    snapshot = capture_equipment_snapshot(station, request.user, today)
                 resolution = HistoricalEquipmentResolution.objects.filter(station=station, trading_date=rev.day.trading_date).order_by('-id').first()
                 if resolution is None and snapshot is None:
-                    raise ValidationError({'equipment': 'Historical equipment applicability is unknown. An owner must verify it for this trading date; the draft and evidence remain saved.'})
+                    # No list was saved for this date. The manager records what is there
+                    # now rather than waiting for the owner; an owner's list still wins.
+                    snapshot = capture_equipment_snapshot(station, request.user, rev.day.trading_date, current_sizes=rev.day.trading_date == today)
+                    if rev.day.trading_date != today and not (snapshot.nozzle_ids and snapshot.tank_ids):
+                        raise ValidationError({'equipment': 'This station has no pumps and tanks in Omesh yet. The draft and evidence remain saved.'})
                 rev.equipment_snapshot = snapshot if resolution is None else None
                 rev.equipment_resolution = resolution
                 config = resolution or snapshot
@@ -557,11 +564,7 @@ class SubmissionView(APIView):
                     raise ValidationError({'readings': 'All active nozzles and tanks require closing readings.'})
                 if any((r.nozzle_id is not None and r.nozzle_id not in required_nozzles) or (r.tank_id is not None and r.tank_id not in required_tanks) for r in rows):
                     raise ValidationError({'readings': 'A reading refers to equipment not active in the dated configuration.'})
-                # A proposal cannot be edited, so publishing one leaves this visible to the owner instead.
-                for field, name in (('deliveries', 'delivery'), ('movements', 'fuel entry')) if not self.approve_proposal else ():
-                    if row := getattr(rev, field).exclude(tank_id__in=required_tanks).select_related('tank').order_by('id').first():
-                        raise ValidationError({field: f'{row.tank.label} is not listed as in use on {rev.day.trading_date}. If the tank is right, ask the owner to put it in use '
-                                                      f'for this date, then submit again. Keep the {name}; your draft is saved.'})
+                # Fuel on a tank not listed as in use is accepted; the owner is told (services.attention).
                 if station.operational_cutover:
                     if not required_nozzles or not required_tanks:
                         raise ValidationError({'equipment': 'Confirm the applicable nozzles and tanks before the pilot.'})
@@ -665,7 +668,7 @@ class RevisionHistoryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date, stage):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         if stage not in ('operational', 'financial'):
             raise Http404
         rows = StageRevision.objects.filter(day__station=station, day__trading_date=query_date(trading_date), stage=stage).select_related('day').order_by('-created_at', '-id')
@@ -893,7 +896,7 @@ class EvidenceDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_id):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         evidence = StageEvidence.objects.filter(pk=evidence_id, revision__day__station=station).first()
         if evidence is None:
             raise Http404
@@ -934,7 +937,7 @@ class OfficialView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, trading_date, stage):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         if stage not in ('operational', 'financial'):
             raise Http404
         rev = official_revisions(station).filter(day__trading_date=query_date(trading_date), stage=stage).select_related('day').first()

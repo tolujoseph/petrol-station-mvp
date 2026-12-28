@@ -10,7 +10,7 @@ from ..services.attention import day_attention, load_context
 from ..services.stages import official_revisions
 from .banking import reconciliation
 from .business_dates import inclusive_dates
-from .foundation import query_date, station_for
+from .foundation import query_date, viewer_station
 from .historical_projection import historical_days, legacy_days, project_day
 from .stages import stage_status, submission_deadline
 
@@ -19,7 +19,7 @@ class DailyOversightView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        station = station_for(request.user, request=request, write=True)
+        station = viewer_station(request)
         start = query_date(request.query_params.get('start'))
         end = query_date(request.query_params.get('end'))
         if start > end or (end - start).days > 366:

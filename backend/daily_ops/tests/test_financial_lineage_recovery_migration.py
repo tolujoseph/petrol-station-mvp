@@ -104,6 +104,7 @@ class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
         submitted=client.post(f'/api/stage-revisions/{draft.id}/submit/',{'expected_version':version},format='json')
         self.assertEqual(submitted.status_code,200,submitted.data)
         self.assertEqual(len(submitted.data['financial_facts']),6)
+        client.force_authenticate(User.objects.create_user(username='result-owner',station_id=station.id,role='owner'))
         result=client.post('/api/trading-days/2026-01-01/financial-reconciliation/').data
         self.assertEqual(result['status'],'partial')
         self.assertIsNone(result['cash']['expected_bank_deposit'])
@@ -111,6 +112,7 @@ class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
         self.assertTrue(submitted.data['revenue_review']['review_required'])
         self.assertTrue(submitted.data['revenue_review']['impact_known'])
         self.assertEqual(Decimal(result['station']['accounted_revenue']),Decimal('1000'))
+        client.force_authenticate(User.objects.get(pk=manager.id))
         replay=client.post(endpoint,{'expected_version':1,'source_fact':old_expense.id},format='json')
         self.assertEqual(replay.status_code,200); self.assertTrue(replay.data['replayed'])
 

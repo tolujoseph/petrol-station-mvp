@@ -135,13 +135,14 @@ class TankInUseTests(ThirdReviewCase):
     def setUp(self):
         super().setUp(); self.openings(tank='1000', first='0', second='0')
 
-    def test_refusal_sends_the_manager_to_the_owner(self):
+    def test_fuel_on_an_unlisted_tank_is_accepted_and_told_to_the_owner(self):
         spare = self.spare()
         for field, row in (('deliveries', {'tank': spare.id, 'delivery_date': DAY, 'purchased': '100', 'received': '100'}),
                            ('movements', {'tank': spare.id, 'kind': 'generator', 'quantity': '5', 'through_nozzle': False})):
             with self.subTest(field), transaction.atomic():
-                message = str(self.entry(400, **{field: [row]})[field])
-                for text in ('Spare', DAY, 'ask the owner to put it in use', 'Keep the'): self.assertIn(text, message)
+                self.entry(200, **{field: [row]})
+                code = 'delivery_tank_not_in_use' if field == 'deliveries' else 'movement_exceeds_fuel'
+                self.assertIn('not', self.found(code)[0]['message'])
                 transaction.set_rollback(True)
 
     def test_proposal_made_before_the_check_is_published_and_shown(self):

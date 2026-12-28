@@ -66,7 +66,7 @@ class BankDepositView(APIView):
     approve_proposal = False
 
     def get(self, request, deposit_id=None):
-        station = station_for(request.user, request=request)
+        station = station_for(request.user, request=request, review=True)
         rows = BankDeposit.objects.filter(station=station).prefetch_related('allocations').order_by('-id')
         if deposit_id is not None:
             row = rows.filter(pk=deposit_id).first()

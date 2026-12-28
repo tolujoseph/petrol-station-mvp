@@ -29,7 +29,9 @@ class FinancialFactLineageTests(TestCase):
         rev=self.patch(rev,financial_facts=items)
         official=self.submit(rev)
         calc='/api/trading-days/2026-02-01/financial-reconciliation/'
+        self.api.force_authenticate(self.owner)
         before=self.api.post(calc).data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(Decimal(before['cash']['expected_bank_deposit']),Decimal('750.01'))
         correction=self.create(stage='financial',reason='Correct notes',expected_official_revision=official['id'])
         self.assertEqual(len(correction['financial_facts']),4)
@@ -37,7 +39,7 @@ class FinancialFactLineageTests(TestCase):
         self.assertEqual(corrected_expense['source_fact_id'],expense['id'])
         self.assertEqual(corrected_expense['inherited_evidence'],[evidence.data['id']])
         corrected=self.submit(correction)
-        after=self.api.post(calc).data
+        self.api.force_authenticate(self.owner); after=self.api.post(calc).data; self.api.force_authenticate(self.manager)
         self.assertEqual(Decimal(after['cash']['expected_bank_deposit']),Decimal('750.01'))
         self.assertEqual(after['cash'],before['cash'])
         self.assertEqual(self.api.get(f'/api/stage-evidence/{evidence.data["id"]}/').status_code,200)
@@ -107,7 +109,9 @@ class FinancialFactLineageTests(TestCase):
         self.assertEqual(restored.status_code,200,restored.data)
         self.assertEqual(self.submit(restored.data)['status'],'submitted')
         self.assertEqual(StageFinancialFact.objects.filter(revision_id=draft['id'],classification='expense').count(),2)
+        self.api.force_authenticate(self.owner)
         result=self.api.post('/api/trading-days/2026-02-01/financial-reconciliation/').data
+        self.api.force_authenticate(self.manager)
         self.assertEqual(result['status'],'partial')
         self.assertIn(expense['id'],result['ambiguous_lineage_fact_ids'])
         self.assertIsNone(result['cash']['expected_bank_deposit'])

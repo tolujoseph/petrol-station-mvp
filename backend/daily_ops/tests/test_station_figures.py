@@ -213,6 +213,26 @@ class PriceChangeTests(FigureCase):
         self.assertEqual(self.result()['price_changes_after_submission'], [])
         self.assertNotIn(('price_change', 'PMS'), self.alerts())
 
+    def test_manager_cannot_change_a_price_once_the_money_record_is_sent(self):
+        from unittest.mock import patch
+        from datetime import datetime, timezone as zone
+        body = {'product_type': 'PMS', 'kind': 'selling', 'amount': '850', 'effective_from': DAY}
+        with patch('daily_ops.api.foundation.timezone.localdate', return_value=datetime(2026, 2, 1, tzinfo=zone.utc).date()):
+            refused = self.api.post('/api/station/prices/', body, format='json')
+            self.assertEqual(refused.status_code, 400); self.assertIn('Only the owner', str(refused.data['detail']))
+            self.as_owner()
+            self.assertEqual(self.api.post('/api/station/prices/', {**body, 'reason': 'Board was wrong'}, format='json').status_code, 201)
+
+    def test_manager_cannot_read_expected_sales(self):
+        self.as_manager(); base = f'/api/trading-days/{DAY}/'
+        self.assertEqual(self.api.get(base + 'financial-reconciliation/').status_code, 404)
+        self.assertEqual(set(self.api.post(base + 'financial-reconciliation/').data), {'id', 'trading_date', 'status'})
+        for path in (base + 'physical/', base + 'physical/?history=true', '/api/station/inventory/'):
+            with self.subTest(path):
+                answer = self.api.get(path); self.assertEqual(answer.status_code, 200)
+                self.assertNotIn('expected_sales_volume', str(answer.data)); self.assertNotIn('revenue', str(answer.data))
+        self.assertIn('expected_sales_volume', str(self.physical()))
+
     def test_price_alert_kind_can_be_listed_and_unreviewed_manager_cannot_close_it(self):
         self.change_price('880'); alert = self.alerts()[('price_change', 'PMS')]
         self.assertEqual(self.api.post(f'/api/station/alerts/{alert.id}/review/', {'action': 'acknowledge', 'reason': 'x', 'idempotency_key': str(uuid4())}, format='json').status_code, 404)
@@ -356,7 +376,7 @@ class SpecificationExampleTests(FigureCase):
         self.assertEqual(result['incomplete'], [])
         self.official().financial_facts.filter(classification='actual_remaining_cash').delete()
         FinancialCalculation.objects.all().delete()
-        result = self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/').data
+        self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/'); result = self.result()
         self.assertIsNone(result['cash']['actual_remaining_cash']); self.assertIsNone(result['cash']['cash_discrepancy'])
         self.assertEqual([row['category'] for row in result['incomplete']], ['actual_remaining_cash'])
 

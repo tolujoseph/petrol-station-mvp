@@ -43,7 +43,7 @@ from ..services.invalidation import invalidate_downstream_results
 from .permissions import IsManager
 from ..services.access import platform_admin
 from .business_dates import inclusive_dates, query_date
-from .foundation import lock_authorized_station, protect_results, station_for
+from .foundation import lock_authorized_station, protect_results, station_for, viewer_station
 from .serializers import (
     DailyEntrySerializer,
     DailyResultSerializer,
@@ -329,7 +329,11 @@ class DailyEntryDetailView(APIView):
 
     def get(self, request, entry_id):
         entry = self.get_entry(request, entry_id)
-        return Response(self.entry_detail(entry))
+        detail = self.entry_detail(entry)
+        if request.user.role == User.Role.MANAGER:
+            # The old combined result holds expected sales, which a manager must not see.
+            detail['calculation_record'] = None
+        return Response(detail)
 
     @staticmethod
     def entry_detail(entry):
@@ -681,9 +685,9 @@ class DailyResultListView(APIView):
             })
 
         start_date, end_date = report_date_bounds(request.query_params)
-        if not station_for(request.user, request=request).id:
+        if not viewer_station(request).id:
             return Response({'group_by': group_by, 'results': [], 'completeness': None})
-        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
+        entries = official_report_entries(viewer_station(request), request.query_params)
         results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result')]
         completeness = report_completeness(entries, start_date, end_date)
 
@@ -725,9 +729,9 @@ class DiscrepancyReportView(APIView):
 
     def get(self, request):
         start_date, end_date = report_date_bounds(request.query_params)
-        if not station_for(request.user, request=request).id:
+        if not viewer_station(request).id:
             return Response({'results': [], 'completeness': None})
-        entries = official_report_entries(station_for(request.user, request=request), request.query_params)
+        entries = official_report_entries(viewer_station(request), request.query_params)
         results = [entry.result for entry in entries if entry.calculation_status == DailyEntry.CalculationStatus.AVAILABLE and hasattr(entry, 'result') and (entry.result.physical_difference != 0 or entry.result.financial_difference != 0)]
         return Response({'results': DailyResultSerializer(results, many=True).data,
                          'completeness': report_completeness(entries, start_date, end_date)})

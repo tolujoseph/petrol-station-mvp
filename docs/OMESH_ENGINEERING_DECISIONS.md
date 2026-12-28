@@ -70,3 +70,15 @@ A minimum shortage is shown only when it holds even if the entries behind it are
 
 ## Business question 10
 What is a normal daily allowance for the generator and station vehicles? Own use above it could then be shown as serious. Until then own use is listed as a minor item whatever its size.
+
+## D13. Business answers of 28 December 2026
+Answers to the open questions above. They replace the parts of D10 and questions 4 to 9 that differ.
+- After the day's money record is sent, only the owner changes that day's price. A manager who sees a mistake sends another record for the same day.
+- Reasons for price changes, the tolerance (NGN 1,000), generator fuel and optional credit repayments stay as they are.
+- Reviewers (supervisor role) read the daily figures, photos, history and reports. They still change nothing except remarks and alerts.
+- Managers never receive expected sales, from the screen or the API.
+- The owner may correct a verified opening after results exist, with a reason. Earlier results are kept.
+- Daily work never waits for the owner. A meter reading below its opening is refused once, then accepted when the manager says the pump shows that number. It is stored (`lower_confirmed`), proves no sales, and the owner sees a serious finding. Entries on a tank not in use are accepted and shown to the owner. A past day with no saved equipment uses the current equipment.
+- Tank-based estimates raise alerts.
+
+Still needs the owner: first setup of pumps, tanks and verified openings, and passing one manager's unfinished draft to another.

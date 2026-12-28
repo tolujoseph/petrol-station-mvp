@@ -138,6 +138,7 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
                 ('incomplete', subject), amount=amount, answer=gap['code'], category=gap.get('category'))
 
     if physical:
+        lower_meters(add, physical.payload, context['nozzles'], product)
         fuel_findings(add, physical.payload, context['tanks'], product)
     if any(row and is_outdated(row.payload) for row in (physical, financial)) and not any(item['code'] == 'calculation_outdated' for item in items):
         add('calculation_outdated', 'medium', 'The saved results for this day were worked out before the current checks were added. They need recalculating.')
@@ -275,6 +276,17 @@ def blank_line_findings(add, payload):
 # An exact figure is kept when a reading behind it is impossible, or typing one would hide a shortage.
 UNRELIABLE = ' A {} for this day is not possible, so this amount cannot be relied on until it is corrected.'
 CAPACITY_READINGS = {'opening': 'the opening fuel of {} is', 'closing': 'the closing reading of {} is', 'delivery': 'one delivery of {} is'}
+
+
+def lower_meters(add, payload, nozzles, product):
+    """A meter that ended below its opening hides that pump's sales, so it is never a quiet note."""
+    for item in payload.get('nozzles', []):
+        name, fuel = nozzles.get(item['nozzle'], (f"Nozzle {item['nozzle']}", None))
+        if item.get('movement') is None or Decimal(item['movement']) >= 0 or (product and fuel != product): continue
+        said = 'The manager checked it and says it is right. ' if item.get('lower_confirmed') else ''
+        add('meter_lower', 'high', f"{name}: the meter ended at {litres(item['closing'])}, below its opening of {litres(item['opening'])}. {said}"
+            'The fuel sold through it cannot be worked out until this is settled. If the meter was replaced or reset, record it under Replaced pump meter. '
+            'If not, check the photo and correct the reading.', ('calculation_failure', 'physical'), product=fuel, nozzle=item['nozzle'])
 
 
 def fuel_findings(add, payload, tanks, product):
