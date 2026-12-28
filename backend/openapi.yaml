@@ -169,6 +169,116 @@ paths:
         '404': {description: Station or role is outside the authorised scope}
         '503':
           $ref: '#/components/responses/AuditUnavailable'
+  /stage-revisions/{revision_id}/:
+    patch:
+      operationId: updateStageDraft
+      description: Draft lists replace the saved list. See API.md for readings, deliveries and movements.
+      parameters:
+        - $ref: '#/components/parameters/Station'
+        - $ref: '#/components/parameters/Revision'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_version]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                notes: {type: string}
+                readings: {type: array, items: {type: object}}
+                deliveries: {type: array, items: {type: object}}
+                movements: {type: array, items: {type: object}}
+                financial_facts:
+                  type: array
+                  items: {$ref: '#/components/schemas/FinancialFactInput'}
+                confirmed_none: {$ref: '#/components/schemas/ConfirmedNone'}
+      responses:
+        '200':
+          description: Saved draft
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StageRevision'}
+        '400': {description: Invalid, contradictory or stale values}
+        '404': {description: Draft is outside the authorised scope}
+        '409': {description: Accounting month is closed}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /stage-revisions/{revision_id}/submit/:
+    post:
+      operationId: submitStageRevision
+      description: Commits the record, then calculates it. A calculation failure does not undo the submission.
+      parameters:
+        - $ref: '#/components/parameters/Station'
+        - $ref: '#/components/parameters/Revision'
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersion'}
+      responses:
+        '200': {$ref: '#/components/responses/SubmittedRevision'}
+        '400':
+          description: Answers are missing, or another submission rule failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MissingAnswers'}
+              example:
+                detail: Some answers are missing.
+                missing_answers:
+                  - {code: product, category: pos_sales, fact: 12, message: 'Choose the fuel for POS sales, or choose Not sure.'}
+        '404': {description: Draft is outside the authorised scope}
+        '409': {description: Evidence is unavailable or the accounting month is closed}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /stage-revisions/{revision_id}/publish-proposal/:
+    post:
+      operationId: publishStageProposal
+      parameters:
+        - $ref: '#/components/parameters/Station'
+        - $ref: '#/components/parameters/Revision'
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersion'}
+      responses:
+        '200': {$ref: '#/components/responses/SubmittedRevision'}
+        '400': {description: Proposal is stale or a submission rule failed}
+        '404': {description: Proposal is outside the authorised scope}
+        '409': {description: Evidence is unavailable or the accounting month is closed}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /station/oversight/daily/:
+    get:
+      operationId: getDailyOversight
+      parameters:
+        - $ref: '#/components/parameters/Station'
+        - {name: start, in: query, required: true, schema: {type: string, format: date}}
+        - {name: end, in: query, required: true, schema: {type: string, format: date}}
+        - {name: product, in: query, schema: {type: string, enum: [PMS, AGO]}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      responses:
+        '200':
+          description: One result per date, at most 31 per page. See API.md for the calculation results.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: {type: integer}
+                  page: {type: integer}
+                  page_size: {type: integer}
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [trading_date, stages, attention, physical, financial, banking]
+                      properties:
+                        trading_date: {type: string, format: date}
+                        stages: {type: object}
+                        attention:
+                          type: array
+                          items: {$ref: '#/components/schemas/Attention'}
+                        physical: {type: object}
+                        financial: {type: object}
+                        banking: {type: [object, 'null']}
+        '400': {description: Invalid dates, product or page}
+        '404': {description: Station owner access is required}
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
 components:
   securitySchemes:
     session: {type: apiKey, in: cookie, name: sessionid}
@@ -187,7 +297,117 @@ components:
         default platform identity and for platform administration operations
         described in the API overview.
       schema: {type: integer, minimum: 1}
+    Revision:
+      name: revision_id
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+  requestBodies:
+    ExpectedVersion:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [expected_version]
+            properties:
+              expected_version: {type: integer, minimum: 1}
   schemas:
+    ConfirmedNone:
+      type: array
+      description: Categories the manager says did not happen. Operational records accept only deliveries.
+      items: {type: string, enum: [deliveries, pos_sales, sales_transfer, credit_sales, repayment, expense]}
+    FinancialFactInput:
+      type: object
+      required: [amount]
+      properties:
+        id: {type: integer}
+        classification: {type: string}
+        field_version: {type: integer}
+        source_fact: {type: integer}
+        amount: {type: string}
+        product_type: {type: string, enum: [PMS, AGO, '']}
+        product_unknown:
+          type: boolean
+          description: The manager was asked and does not know the fuel. Not valid together with product_type.
+        payment_method: {type: string, maxLength: 40, description: 'Required for an expense at submission; unknown means Not sure.'}
+    StageRevision:
+      type: object
+      properties:
+        id: {type: integer}
+        stage: {type: string, enum: [operational, financial]}
+        status: {type: string, enum: [draft, proposed, submitted]}
+        version: {type: integer}
+        confirmed_none: {$ref: '#/components/schemas/ConfirmedNone'}
+        financial_facts:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: integer}
+              classification: {type: string}
+              amount: {type: string}
+              product_type: {type: string}
+              product_unknown: {type: boolean}
+              payment_method: {type: string}
+    CalculationOutcome:
+      type: object
+      required: [status, id, reasons]
+      properties:
+        status: {type: string, enum: [available, partial, incomplete, failed, unavailable, pending, blocked_closed_period]}
+        id: {type: [integer, 'null']}
+        reasons: {type: array, items: {type: string}}
+        reason: {type: string}
+        created: {type: boolean}
+    Processing:
+      type: [object, 'null']
+      description: Null when a correction is only proposed.
+      required: [physical, financial]
+      properties:
+        physical: {$ref: '#/components/schemas/CalculationOutcome'}
+        financial: {$ref: '#/components/schemas/CalculationOutcome'}
+        following:
+          type: object
+          properties:
+            calculated: {type: array, items: {type: string, format: date}}
+            pending: {type: array, items: {type: string, format: date}}
+    MissingAnswers:
+      type: object
+      properties:
+        detail: {type: string}
+        missing_answers:
+          type: array
+          items:
+            type: object
+            required: [code, category, fact, message]
+            properties:
+              code: {type: string, enum: [product, payment_method, deliveries, category]}
+              category: {type: string}
+              fact: {type: [integer, 'null']}
+              message: {type: string}
+    Attention:
+      type: object
+      required: [code, severity, message]
+      properties:
+        code:
+          type: string
+          enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
+                 calculation_partial, incomplete_answer, fuel_shortage, fuel_excess, delivery_shortage,
+                 delivery_excess, delivery_date, sales_shortfall, sales_excess, negative_expected_cash,
+                 cash_shortfall, cash_excess, price_change, correction_waiting, records_incomplete]
+        severity: {type: string, enum: [high, medium, low]}
+        message: {type: string}
+        amount: {type: string}
+        litres: {type: string}
+        product: {type: string}
+        tank: {type: integer}
+        stage: {type: string}
+        revision: {type: integer}
+        answer: {type: string}
+        category: {type: string}
+        level: {type: string, enum: [station]}
+        net: {type: boolean}
+        alert_id: {type: integer}
     Role:
       type: string
       enum: [manager, owner, supervisor]
@@ -203,6 +423,17 @@ components:
         pending_revenue_reviews: {type: integer}
         legacy_source: {type: [integer, 'null']}
   responses:
+    SubmittedRevision:
+      description: Saved revision and the outcome of its calculation
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/StageRevision'
+              - type: object
+                required: [processing]
+                properties:
+                  processing: {$ref: '#/components/schemas/Processing'}
     CsrfToken:
       description: CSRF token for subsequent unsafe requests
       content:

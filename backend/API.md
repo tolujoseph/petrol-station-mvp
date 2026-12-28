@@ -250,11 +250,54 @@ calendar date. Submissions after that instant are accepted and returned as late.
   trading day. When historical equipment is unconfirmed, the current register is
   provided for reference. The preview writes no readings. Submission resolves and
   records the applicable openings under the station lock.
+* Draft PATCH also accepts `confirmed_none`, a list of categories the manager says
+  did not happen: `deliveries` for operational; `pos_sales`, `sales_transfer`,
+  `credit_sales`, `repayment` and `expense` for financial. It replaces the saved
+  list. A financial fact accepts `product_unknown: true`, meaning the manager was
+  asked and does not know the fuel. Setting either `product_type` or
+  `product_unknown` replaces the other. A key from the wrong stage, an unknown key,
+  a category with both rows and a `confirmed_none` entry, or a fact with both
+  answers returns 400. Drafts can otherwise be saved with answers missing. Both
+  values are returned and copied into correction drafts.
 * `POST /api/stage-revisions/42/submit/` takes `{"expected_version":2}`.
+  Each `gross_cash_sales`, `pos_sales`, `sales_transfer` and `credit_sales` fact
+  needs a fuel or `product_unknown`; each `expense` needs a `payment_method`, where
+  `unknown` means Not sure. `deliveries` (operational) and `pos_sales`,
+  `sales_transfer`, `credit_sales` and `expense` (financial) each need a row or a
+  `confirmed_none` entry. A zero row is an answer. Otherwise the response is 400
+  and the draft stays saved:
+
+  ```json
+  {"detail": "Some answers are missing.",
+   "missing_answers": [{"code": "product", "category": "pos_sales", "fact": 12,
+                        "message": "Choose the fuel for POS sales, or choose Not sure."}]}
+  ```
+
+  `code` is `product`, `payment_method`, `deliveries` or `category`; `fact` is null
+  when the answer concerns a whole category. Missing cash sales or counted cash
+  keep their existing `financial_facts` error. A correction of an older record
+  must be answered too. Publishing a proposal does not ask again, because a
+  proposal cannot be edited; its gaps appear in `incomplete`.
   Missing known required readings or photographs returns 400 and preserves the
   draft. Repeating a successful submission by its actor returns the same
   submission. Successful submissions remain immutable; a correction is a new
   revision with its own facts and evidence. No owner approval is required.
+
+  The record is committed first and then calculated, physical before financial.
+  The response, and that of `publish-proposal/`, adds:
+
+  ```json
+  {"processing": {"physical": {"status": "available", "id": 8, "reasons": []},
+                  "financial": {"status": "partial", "id": 9, "reasons": ["Expense payment method is missing or unrecognised; cash reconciliation is unavailable."]},
+                  "following": {"calculated": ["2026-02-02"], "pending": []}}}
+  ```
+
+  `status` is a calculation status or `failed`, `unavailable`, `pending` or
+  `blocked_closed_period`; `id` is null when nothing was calculated. `following`
+  lists later dates whose results depended on this one: up to 14 outstanding dates are
+  calculated in date order and the rest stay pending. `processing` is null for
+  a correction that is only proposed. A calculation failure never undoes the
+  submission. Repeating a submission only calculates a date still outstanding.
 * `GET /api/stage-revisions/42/`,
   `GET /api/trading-days/2026-02-01/operational/official/`, and
   `GET /api/trading-days/2026-02-01/operational/history/` provide raw facts,
@@ -272,8 +315,8 @@ zero. An intervening missing calendar date sets `opening_gap`; a historical
 correction retains the original inherited opening but sets
 `opening_is_current` false. Initial openings are accepted only from the owner's
 verified records. Legacy pump-level readings are never converted into nozzle
-readings. The calculation status is `unavailable` because the new reconciliation
-engines are deferred, and stage facts remain retrievable.
+readings. `calculation_status` on a stage stays `unavailable`: a stage holds facts
+only, and its results are read from the physical and financial routes below.
 
 Equipment activation history did not exist in legacy data. Dated snapshots are
 recorded on equipment changes and, where absent, on first submission for the
@@ -374,10 +417,9 @@ still identify stage financial calculations as unavailable until Milestone 4.
   date; otherwise `totals_complete` is false and totals are null.
 
 Corrections invalidate current results on that date and later dates atomically;
-old records remain accessible in history. Recalculation is explicit and a
-historically invalidated opening remains unavailable pending a corrected
-submission or the later downstream dependency engine. This contract requires
-frontend adaptation; no frontend files are changed here.
+old records remain accessible in history. The corrected date and up to 14 later
+outstanding dates are then calculated automatically. Results carry `incomplete`; the
+physical result lists `deliveries` when an older record has no answer for them.
 
 Inventory includes `movement_totals_complete` separately from stock
 `totals_complete`; opening stock, actual delivered, stock depletion and
@@ -497,6 +539,28 @@ are positive for shortage. Product net profit is before unallocated shared
 expenses; station net includes shared expenses once. Other classifications are
 unresolved and block a complete net result. Cash-paid expenses alone reduce
 expected remaining cash and expected deposit; deposit verification is deferred.
+Spending more cash than was sold gives a negative `cash.expected_remaining_cash`,
+and `cash.expected_bank_deposit` is then null, never a negative obligation.
+`cash.other_cash_movements` lists recorded repayments, deposits, owner drawings and
+imprest, which are not sales and are not in expected cash.
+
+`incomplete` lists what the record leaves unknown as `{code, category, message,
+amount, fact_ids}`, with `code` `product`, `payment_method` or `category`. If any
+sale has no known fuel, no product comparison is made; `station.sales_comparison_level` is
+`station` instead of `product`, and `station.pump_net_discrepancy` compares all
+recorded sales with all pump sales. `station.expected_net_discrepancy` and
+`station.pump_net_discrepancy` net every fuel, so an excess can hide a shortage.
+Show them only as net figures; `pump_shortages` and `pump_excesses` keep the
+directions apart. The former netted `station.expected_shortage` and
+`station.pump_shortage` keys are removed; retained older results still have them.
+
+`price_changes_after_submission` lists each fuel whose applicable selling price
+changed after the date's first official financial submission: `product`,
+`old_price`, `new_price`, `changed_by`, `changed_by_name`, `changed_at`, `reason`,
+`price_id`, every step in `changes`, and `at_old_price` and `at_new_price`, each
+with `pump_revenue`, `pump_shortage` and `station_pump_net_discrepancy`. A price
+first entered after submission has a null `old_price`. A price changed and then put
+back is still listed.
 
 Owners create financial fields with `POST /api/station/financial-fields/`
 (`name`, `classification`, `effective_from`, optional `active`). Create an audited
@@ -602,7 +666,7 @@ and payloads but does not expose them as verified impacts. Migration 0045 also
 checks the validity of matching source references and frozen facts. A missing
 physical dependency can support a partial impact only when the snapshot records
 the missing dependency; it cannot support a complete impact. This endpoint does not provide general historical
-recalculation, which remains Milestone 6 work.
+recalculation; see `POST /api/station/recalculate/`.
 
 Normal financial submissions and owner-resolution corrections both validate
 source lineage, configured classifications and the integrity of inherited and
@@ -705,6 +769,21 @@ financial and banking results. Missing dates remain visible. Optional `product`
 filters product result rows and omits station totals and shared banking amounts.
 The response does not aggregate values across days.
 
+Each day has `attention`, an ordered list (high, medium, low severity) of
+`{code, severity, message}` with optional `amount`, `litres`, `product`, `tank`,
+`stage`, `revision`, `answer`, `category`, `level`, `net` and `alert_id`. Amounts
+are positive decimal strings; the code gives the direction. Codes are
+`overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
+`calculation_pending`, `calculation_partial`, `incomplete_answer`,
+`fuel_shortage`, `fuel_excess`, `delivery_shortage`, `delivery_excess`,
+`delivery_date`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
+`cash_shortfall`, `cash_excess`, `price_change`, `correction_waiting` and
+`records_incomplete`. Messages come from saved results. A sales finding with
+`level: "station"` and `net: true` is not a result for any one fuel. The list is never
+empty for a day whose records or results are incomplete. Comparisons with the
+tank-based sales estimate and calibration are not repeated here; they remain in
+the results and alerts.
+
 `POST /api/station/recalculate/` allows an owner to retry a bounded range of up
 to 31 days with `start` and `end`. Dates are processed chronologically, physical
 before financial; a failed physical calculation prevents its dependent financial
@@ -712,8 +791,14 @@ calculation for that date. Each day reports its own result, so a failure does
 not undo saved submissions or prevent retry. For invalidated inherited openings the physical calculation derives a new
 opening from the latest eligible submitted predecessor and records its source in
 the result, without changing submitted readings. Missing dates and unreviewed
-predecessors remain unavailable. Broader dependency coverage remains under
-development.
+predecessors remain unavailable.
+
+Submission calculates automatically, as do changes to selling or landing prices,
+product settings and verified openings; those POST responses add
+`recalculation: {calculated, pending}` with the affected dates. Operators finish
+pending or failed dates with `manage.py retry_calculations --station ID --owner ID
+[--limit 31]`. It works in date order, skips closed months, reuses current results and
+exits with an error if a calculation fails again.
 
 `GET /api/station/recalculate/` lists up to 500 persisted observations from
 automatic invalidations and individual or range calculation attempts, including
@@ -779,6 +864,13 @@ condition from its review state. Owners and supervisors POST `action` (`acknowle
 `/api/station/alerts/{id}/review/`. An active detected condition cannot be
 resolved; acknowledgement does not change its underlying data. Repeated
 identical review requests return the original event.
+
+Kind `incomplete` has subject `product`, `payment_method`, `deliveries` or a
+category and clears when the answer is given. Kind `price_change` has the fuel as
+subject. Recalculation never clears it: either review action closes it, and only a
+newer price change reopens it. `pump_financial` and `expected_financial` have
+subject `station`, `details.level: "station"` and `details.net: true` when no fuel can
+be compared; the same difference is never also raised for a fuel.
 
 `GET/POST /api/station/notification-recipients/` lists or sets an owner-managed
 recipient (`email`, `active`, `reason`) for that station. Configuration changes
