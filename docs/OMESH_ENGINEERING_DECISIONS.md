@@ -64,3 +64,9 @@ R09. A replaced or reset meter needs an owner's reasoned, audited action. Unexpl
 
 ## D11. What the software cannot detect
 From the entries alone: a repayment nobody records, a delivery under-declared as both bought and received, a meter and tank both misread by the same litres, overcharging customers, and an invented credit customer. These need photographs, supplier invoices, terminal totals or a phone call. Small shortages inside tolerance raise no daily alert but add up in period reports. The owner guide should say so.
+
+## D12. A false accusation is as serious as a hidden shortage
+A minimum shortage is shown only when it holds even if the entries behind it are doubtful. Impossible readings prove nothing and give no minimum.
+
+## Business question 10
+What is a normal daily allowance for the generator and station vehicles? Own use above it could then be shown as serious. Until then own use is listed as a minor item whatever its size.
