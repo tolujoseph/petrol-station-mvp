@@ -1,6 +1,9 @@
 # Petrol Station MVP
 
-Django REST backend (`backend/`) + React/Vite frontend (`frontend/`).
+Django REST backend (`backend/`). The React frontend is a separate repository, `petrol-station-frontend`:
+clone it beside this one as `frontend` or `petrol-station-frontend`, or set `FRONTEND_DIR`.
+
+> **`frontend/` in this repository is obsolete.** It predates the current API and is not maintained, started or tested.
 
 ## Quick start
 
@@ -16,7 +19,7 @@ To run the setup step alone: `./setup.sh`.
 - App: http://localhost:5173
 - Django admin: http://localhost:8000/admin/ (the port moves up automatically if 8000 is taken; `dev.sh` prints the real one)
 
-The frontend has no login page yet and uses your Django session, so **sign in at the Django admin first**, then open the app.
+Open the app and sign in with one of the demo accounts below.
 
 ## Demo logins
 
@@ -29,3 +32,13 @@ Created by `python manage.py seed_demo` (also adds product prices, reconciliatio
 | `admin` | Manager + Django admin access |
 
 Demo data is for local development only. See `backend/API.md` for the API.
+
+## Tests
+
+```bash
+cd backend
+DJANGO_DEBUG=True uv run --locked python manage.py test daily_ops
+```
+
+SQLite skips the PostgreSQL-only tests. Run the suite on PostgreSQL before a release: `.github/workflows/tests.yml` shows the settings and runs both.
+See `docs/OMESH_IMPROVEMENT_PROGRESS.md` for current status and `docs/OMESH_ENGINEERING_DECISIONS.md` for decisions.
