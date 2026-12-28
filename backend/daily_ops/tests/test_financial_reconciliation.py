@@ -171,7 +171,7 @@ class FinancialReconciliationTests(TestCase):
         fin.financial_facts.filter(classification='gross_cash_sales').update(amount=805895)
         StageFinancialFact.objects.create(revision=fin,classification='pos_sales',product_type='AGO',amount=807895)
         result=calculate(self.station,self.day.trading_date,self.rev,fin,physical)
-        self.assertEqual(Decimal(result['station']['expected_shortage']),0)
+        self.assertEqual(Decimal(result['station']['expected_net_discrepancy']),0)
         self.assertEqual(Decimal(result['station']['expected_shortages']),1000)
         self.assertEqual(Decimal(result['station']['expected_excesses']),1000)
 
@@ -182,9 +182,11 @@ class FinancialReconciliationTests(TestCase):
         price=ProductPrice.objects.get(station=self.station,product_type='PMS',kind='selling')
         response=self.client.post('/api/station/prices/', {'product_type':'PMS','kind':'selling','amount':'1300','effective_from':'2025-01-01','expected_revision':price.id,'reason':'Correct verified price'},format='json')
         self.assertEqual(response.status_code,201,response.data)
-        self.assertEqual(self.client.get(url).data['status'],'unavailable')
-        self.assertEqual(self.client.get(url,{'history':'true'}).data[0]['id'],prior['id'])
-        current=self.client.post(url).data
+        self.assertFalse(FinancialCalculation.objects.get(pk=prior['id']).current)
+        history=self.client.get(url,{'history':'true'}).data
+        self.assertEqual({row['id']:row['current'] for row in history}[prior['id']],False)
+        self.assertEqual(len(history),2)
+        current=self.client.get(url).data
         self.assertNotEqual(current['id'],prior['id'])
         self.assertEqual(Decimal(current['products'][0]['expected_revenue']),Decimal('625.5')*1300)
 

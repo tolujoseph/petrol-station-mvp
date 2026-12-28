@@ -15,6 +15,7 @@ from .access import lock_station_for_actor
 from .calculations import calibration_volume, chargeable_pump_volume
 from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
+from .submission_answers import unanswered_categories
 
 ZERO = Decimal('0')
 
@@ -226,7 +227,10 @@ def calculate(revision):
         for key in ('raw_shortages', 'raw_excesses'):
             values = [product[key] for product in products]
             station_totals[key] = sum(values, ZERO) if values and all(value is not None for value in values) else None
-    return serial({'status': 'available' if complete else 'incomplete', 'totals_complete': complete, 'reasons': reasons, 'station_totals': station_totals,
+    incomplete = [{'code': 'deliveries', 'category': 'deliveries', 'amount': None, 'fact_ids': [],
+                   'message': 'No answer was recorded for fuel deliveries, so the tank figures assume there were none.'}
+                  for _ in unanswered_categories(revision)]
+    return serial({'status': 'available' if complete else 'incomplete', 'totals_complete': complete, 'reasons': reasons, 'incomplete': incomplete, 'station_totals': station_totals,
                    'nozzles': nozzles, 'pumps': pumps, 'tank_groups': tanks, 'products': products, 'deliveries': deliveries,
                    'equipment_snapshot': revision.equipment_snapshot_id, 'equipment_resolution': revision.equipment_resolution_id})
 

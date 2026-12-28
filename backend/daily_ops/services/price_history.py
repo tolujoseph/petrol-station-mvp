@@ -1,0 +1,75 @@
+"""Selling-price changes made after a day's financial record was submitted.
+
+The price in force at submission is rebuilt from append-only price rows, so a
+later change stays visible however often the day is recalculated.
+"""
+from datetime import timedelta
+from django.db.models.functions import Coalesce
+from ..models import ProductPrice, ProductSettings, StageRevision
+
+
+def first_financial_submission(station, day):
+    return (StageRevision.objects.filter(day__station=station, day__trading_date=day, stage='financial', status='submitted')
+            .order_by(Coalesce('published_at', 'submitted_at'), 'id').first())
+
+
+def legacy_recorded_at(row):
+    """Legacy settings have no timestamp of their own.
+
+    The legacy endpoint saves matching selling and landing price rows in the
+    same transaction; those give the time. Otherwise the row predates price
+    history and is treated as already in force.
+    """
+    created = {}
+    for kind, amount in (('selling', row.selling_price), ('landing', row.landing_cost)):
+        first = (ProductPrice.objects.filter(station_id=row.station_id, product_type=row.product_type, kind=kind,
+                                             effective_from=row.effective_from).order_by('id').first())
+        if not first or first.amount != amount:
+            return None
+        created[kind] = first.created_at
+    if abs(created['selling'] - created['landing']) > timedelta(seconds=5):
+        return None
+    return created['selling']
+
+
+def price_changes(station, day):
+    """One entry per product whose applicable selling price changed after submission."""
+    submission = first_financial_submission(station, day)
+    if not submission:
+        return []
+    moment = submission.submitted_at
+    rows = list(ProductPrice.objects.filter(station=station, kind='selling', effective_from__lte=day)
+                .select_related('created_by').order_by('created_at', 'id'))
+    changed = []
+    for product in sorted({row.product_type for row in rows if row.created_at > moment}):
+        prices = [row for row in rows if row.product_type == product]
+        legacy = [(row, legacy_recorded_at(row)) for row in
+                  ProductSettings.objects.filter(station=station, product_type=product, effective_from__lte=day)]
+
+        def in_force(at):
+            # Same precedence as calculations.resolve_price, as it stood at `at`.
+            price = max((row for row in prices if row.created_at <= at),
+                        key=lambda row: (row.effective_from, row.id), default=None)
+            setting = max((row for row, recorded in legacy if recorded is None or recorded <= at),
+                          key=lambda row: row.effective_from, default=None)
+            if price and (not setting or price.effective_from >= setting.effective_from):
+                return price.amount
+            return setting.selling_price if setting and setting.selling_price >= 0 else None
+
+        original = previous = in_force(moment)
+        events = []
+        for row in prices:
+            if row.created_at <= moment:
+                continue
+            amount = in_force(row.created_at)
+            if amount == previous:
+                continue
+            events.append({'price_id': row.id, 'old_price': previous, 'new_price': amount,
+                           'changed_by': row.created_by_id,
+                           'changed_by_name': (row.created_by.get_full_name() or row.created_by.username) if row.created_by else None,
+                           'changed_at': row.created_at.isoformat(), 'reason': row.reason})
+            previous = amount
+        if events:
+            last = events[-1]
+            changed.append({**last, 'product': product, 'old_price': original, 'changes': events})
+    return changed

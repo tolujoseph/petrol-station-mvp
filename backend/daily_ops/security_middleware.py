@@ -22,7 +22,8 @@ ALLOWED = {
     'status':{'pending','partially_deposited','deposited','overdue','unavailable'},
     'kind':{'stage','deposit','ambiguity','financial_review','month','alert_review','raw_physical',
             'adjusted_physical','stock_movement','delivery','low_inventory','expected_financial',
-            'pump_financial','cash','financial_ambiguity','correction_review','banking','missing_submission','calculation_failure'},
+            'pump_financial','cash','financial_ambiguity','correction_review','banking','missing_submission','calculation_failure',
+            'price_change','incomplete'},
 }
 
 

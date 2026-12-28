@@ -41,7 +41,7 @@ class FinancialAcceptanceTests(TestCase):
         fin.financial_facts.filter(classification='gross_cash_sales').update(amount=817150)
         StageFinancialFact.objects.create(revision=fin,classification='pos_sales',product_type='AGO',amount=821150)
         result=calculate(self.station,self.day.trading_date,self.rev,fin,physical)
-        self.assertEqual(Decimal(result['station']['pump_shortage']),0)
+        self.assertEqual(Decimal(result['station']['pump_net_discrepancy']),0)
         self.assertEqual(Decimal(result['station']['pump_shortages']),2000)
         self.assertEqual(Decimal(result['station']['pump_excesses']),2000)
         self.assertTrue(result['station']['pump_anomaly'])
@@ -66,8 +66,8 @@ class FinancialAcceptanceTests(TestCase):
         manager=User.objects.create_user(username='audited-manager',station=self.station,role='manager'); self.client.force_authenticate(manager)
         day='/api/trading-days/2026-01-01/financial/draft/'
         rev=self.client.post(day,{},format='json').data; url=f'/api/stage-revisions/{rev["id"]}/'
-        facts=[{'field_version':repayment['id'],'amount':'200'}, {'field_version':cash['id'],'amount':'10'}, {'field_version':remaining['id'],'amount':'9'}]
-        saved=self.client.patch(url,{'expected_version':rev['version'],'financial_facts':facts},format='json'); self.assertEqual(saved.status_code,200,saved.data)
+        facts=[{'field_version':repayment['id'],'amount':'200'}, {'field_version':cash['id'],'amount':'10','product_unknown':True}, {'field_version':remaining['id'],'amount':'9'}]
+        saved=self.client.patch(url,{'expected_version':rev['version'],'confirmed_none':['pos_sales','sales_transfer','credit_sales','expense'],'financial_facts':facts},format='json'); self.assertEqual(saved.status_code,200,saved.data)
         rows=saved.data['financial_facts']; repayment_row=next(x for x in rows if x['classification']=='repayment')
         attack=[{'id':x['id'],'classification':('pos_sales' if x['id']==repayment_row['id'] else x['classification']),'amount':x['amount']} for x in rows]
         self.assertEqual(self.client.patch(url,{'expected_version':saved.data['version'],'financial_facts':attack},format='json').status_code,400)
@@ -99,7 +99,7 @@ class FinancialAcceptanceTests(TestCase):
             item={'id':row['id'],'amount':row['amount']}
             if row['classification']=='repayment': item['field_version']=restored.data['id']
             corrected_rows.append(item)
-        owner_edit=self.client.patch(f'/api/stage-revisions/{owner_draft.data["id"]}/',{'expected_version':owner_draft.data['version'],'financial_facts':corrected_rows},format='json')
+        owner_edit=self.client.patch(f'/api/stage-revisions/{owner_draft.data["id"]}/',{'expected_version':owner_draft.data['version'],'confirmed_none':['sales_transfer','credit_sales','expense'],'financial_facts':corrected_rows},format='json')
         self.assertEqual(owner_edit.status_code,200,owner_edit.data)
         self.assertIn('pos_sales',[x['classification'] for x in owner_edit.data['financial_facts']])
         self.assertEqual(StageFinancialFact.objects.get(pk=repayment_row['id']).classification,'repayment')

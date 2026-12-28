@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from daily_ops.models import (FinancialAmbiguityResolution, FinancialCalculation, StageFinancialFact, StageRevision, User)
 from daily_ops.tests import test_financial_reconciliation
+from daily_ops.tests.answers import answer
 
 
 class FinancialAmbiguityResolutionTests(TestCase):
@@ -57,9 +58,10 @@ class FinancialAmbiguityResolutionTests(TestCase):
         official=response.data['revision']
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':official,'reason':'Update notes'},format='json')
         self.assertEqual(draft.status_code,201,draft.data)
+        answered=answer(self.client,draft.data)
         excluded=next(f for f in draft.data['financial_facts'] if f['source_fact_id']==response.data['decisions'][0]['result_fact_id'])
         self.assertEqual(excluded['financial_effect'],'excluded'); self.assertFalse(excluded['lineage_ambiguous'])
-        self.assertEqual(self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':draft.data['version']},format='json').status_code,200)
+        self.assertEqual(self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':answered['version']},format='json').status_code,200)
         after=self.client.post(self.calc).data; self.assertEqual(Decimal(after['station']['expected_net_profit']),70195)
 
     def test_sales_and_expense_dependencies_and_partial_then_combined_resolution(self):
@@ -67,7 +69,7 @@ class FinancialAmbiguityResolutionTests(TestCase):
         sale=StageFinancialFact.objects.create(revision=fin,classification='gross_cash_sales',amount=100,product_type='PMS',lineage_ambiguous=True)
         expense=StageFinancialFact.objects.create(revision=fin,classification='expense',amount=20,product_type='PMS',payment_method='cash',lineage_ambiguous=True)
         before=self.client.post(self.calc).data
-        self.assertIsNone(before['station']['accounted_revenue']); self.assertIsNone(before['station']['expected_shortage'])
+        self.assertIsNone(before['station']['accounted_revenue']); self.assertIsNone(before['station']['expected_net_discrepancy'])
         self.assertIsNone(before['station']['operating_expenses']); self.assertIsNone(before['cash']['gross_cash_sales'])
         self.assertEqual(Decimal(before['known_financial_subtotals']['accounted_revenue']),800000)
         self.assertEqual(Decimal(before['station']['expected_gross_profit']),88695)
@@ -119,6 +121,7 @@ class FinancialAmbiguityResolutionTests(TestCase):
     def test_authorization_stale_and_review_acknowledgement_does_not_resolve(self):
         fin=self.prepare(); fact=StageFinancialFact.objects.create(revision=fin,classification='expense',amount=7,product_type='PMS',payment_method='cash',lineage_ambiguous=True)
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':fin.id,'reason':'Review figures'},format='json').data
+        draft=answer(self.client,draft)
         submitted=self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':draft['version']},format='json').data
         flag=submitted['revenue_review']; self.assertTrue(flag['lineage_resolution_required'])
         ack=self.client.post(f'/api/station/financial-correction-reviews/{flag["id"]}/review/',{'note':'Reviewed, still unresolved'},format='json')

@@ -1,0 +1,241 @@
+"""Plain-language summary of what an owner should look at for one trading day.
+
+Everything here is read from saved records and saved calculations. No figure is
+recalculated and no missing figure is guessed.
+"""
+from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP
+from django.db.models import F
+from ..models import BankDeposit, FinancialCorrectionReview, OperationalAlert, RecalculationObligation, StageRevision, Tank
+from .recalculation_obligations import explain
+
+FUELS = {'PMS': 'petrol (PMS)', 'AGO': 'diesel (AGO)'}
+RECORDS = {'operational': 'pump and tank record', 'financial': 'sales and cash record'}
+CALCULATIONS = {'physical': 'fuel check', 'financial': 'sales and cash check'}
+SEVERITIES = ('high', 'medium', 'low')
+# Causes that already have their own line in the summary.
+EXPLAINED_ELSEWHERE = ('submission is missing', 'physical calculation is missing', 'Physical product coverage',
+                       'Sales without product attribution', 'Expense payment method', 'Required or valid financial facts')
+
+
+def plain(value):
+    text = f'{Decimal(str(value)).copy_abs().quantize(Decimal("0.01"), ROUND_HALF_UP):,.2f}'
+    return text.removesuffix('.00')
+
+
+def naira(value): return f'₦{plain(value)}'
+def litres(value): return f'{plain(value)} L'
+
+
+def load_context(station, start, end):
+    """Everything the summary needs for a page of days, in a fixed number of queries."""
+    context = {'tanks': dict(Tank.objects.filter(station=station).values_list('id', 'label')),
+               'alerts': defaultdict(dict), 'obligations': {}, 'reviews': defaultdict(list),
+               'proposals': defaultdict(list), 'deposits': defaultdict(list)}
+    dates = (start, end)
+    for alert in OperationalAlert.objects.filter(station=station, trading_date__range=dates):
+        context['alerts'][alert.trading_date][(alert.kind, alert.subject)] = alert
+    for row in RecalculationObligation.objects.filter(station=station, trading_date__range=dates):
+        context['obligations'][(row.trading_date, row.stage)] = row
+    for row in FinancialCorrectionReview.objects.filter(revision__day__station=station, revision__day__trading_date__range=dates,
+                                                        reviewed_at__isnull=True).select_related('revision__day').order_by('id'):
+        context['reviews'][row.revision.day.trading_date].append(row)
+    for row in StageRevision.objects.filter(day__station=station, day__trading_date__range=dates,
+                                            status='proposed').select_related('day').order_by('id'):
+        context['proposals'][row.day.trading_date].append(row)
+    for row in BankDeposit.objects.filter(station=station, deposit_date__range=dates, published_at__isnull=True,
+                                          proposed_replacement_for__current=True).order_by('id'):
+        context['deposits'][row.deposit_date].append(row)
+    return context
+
+
+def day_attention(day, stages, revisions, physical, financial, context, product=None):
+    """Ordered findings for one day.
+
+    `stages` is the stage status shown to the owner, `revisions` the official
+    revision per stage, and `physical`/`financial` the current results only.
+    With `product`, other fuels and station-level money are left out.
+    """
+    items, alerts = [], context['alerts'].get(day, {})
+
+    def add(code, severity, message, alert=None, **values):
+        found = alerts.get(alert) if alert else None
+        item = {'code': code, 'severity': severity, 'message': message,
+                **{key: value for key, value in values.items() if value is not None}}
+        if found and found.active:
+            item['alert_id'] = found.id
+        items.append(item)
+
+    for stage, name in RECORDS.items():
+        state = stages[stage]
+        if state['state'] == 'submitted':
+            continue
+        alert = ('missing_submission', stage)
+        if state['state'] == 'incomplete':
+            add('record_needs_review', 'high', f'The {name} was submitted but needs your review before it can be used.', alert, stage=stage)
+            continue
+        started = ' It has been started but not submitted.' if state['state'] == 'draft' else ''
+        if state['overdue']:
+            add('overdue_record', 'high', f'The {name} is overdue.{started}', alert, stage=stage)
+        else:
+            add('missing_record', 'medium', f'The {name} has not been submitted yet.{started}', alert, stage=stage)
+
+    for calculation, result, needed in (('physical', physical, bool(revisions.get('operational'))),
+                                        ('financial', financial, any(revisions.values()))):
+        name, alert = CALCULATIONS[calculation], ('calculation_failure', calculation)
+        obligation = context['obligations'].get((day, calculation))
+        if result is None:
+            source = 'operational' if calculation == 'physical' else None
+            blocked = [stage for stage in stages if stages[stage]['state'] == 'incomplete' and source in (None, stage)]
+            if not needed or blocked:
+                continue
+            if obligation and obligation.status == 'failed':
+                add('calculation_failed', 'high', f'The {name} could not be calculated. The submitted record is safe; run the calculation again.', alert)
+            else:
+                add('calculation_pending', 'medium', f'The {name} has not been calculated yet.', alert)
+            continue
+        if obligation and obligation.status == 'failed':
+            add('calculation_failed', 'high', f'The latest attempt to recalculate the {name} failed. The figures shown are from the earlier calculation.', alert)
+        reasons = [reason for reason in explain(result.payload) if not any(text in reason for text in EXPLAINED_ELSEWHERE)
+                   and not (calculation == 'financial' and 'Official physical calculation' in reason)]
+        if product:
+            tanks = [f"Tank {tank.get('tank')}:" for tank in result.payload.get('tank_groups', []) if tank.get('product') != product]
+            other = tanks + [f'{fuel}:' for fuel in FUELS if fuel != product]
+            reasons = [reason for reason in reasons if not reason.startswith(tuple(other))]
+        if result.status != 'available' and reasons:
+            for tank_id, label in context['tanks'].items():
+                reasons = [reason.replace(f'Tank {tank_id}: ', f'{label}: ') for reason in reasons]
+            add('calculation_partial', 'medium', f'The {name} is incomplete. ' + ' '.join(reasons), alert)
+
+    for result in (physical, financial):
+        for gap in (result.payload.get('incomplete', []) if result else []):
+            amount = gap.get('amount')
+            subject = gap.get('category') if gap['code'] == 'category' else gap['code']
+            add('incomplete_answer', 'medium', gap['message'] + (f' Amount: {naira(amount)}.' if amount is not None else ''),
+                ('incomplete', subject), amount=amount, answer=gap['code'], category=gap.get('category'))
+
+    if physical:
+        fuel_findings(add, physical.payload, context['tanks'], product)
+    if financial:
+        money_findings(add, financial.payload, product)
+
+    price_findings(add, alerts, financial, product)
+
+    official = {row.id for row in revisions.values() if row}
+    for row in context['proposals'].get(day, []):
+        if row.previous_revision_id in official:
+            add('correction_waiting', 'medium', f'A correction to the {RECORDS[row.stage]} is waiting for your review.', revision=row.id)
+    for row in context['reviews'].get(day, []):
+        change = row.sales_change
+        effect = f' It changed recorded sales by {"+" if change > 0 else "-"}{naira(change)}.' if change else ''
+        add('correction_waiting', 'medium', f'A published change to the sales and cash record is waiting for your review.{effect}',
+            ('correction_review', str(row.id)), revision=row.revision_id)
+    for row in context['deposits'].get(day, []):
+        if not product:
+            add('correction_waiting', 'medium', 'A correction to a reported bank deposit is waiting for your review.', amount=str(row.amount))
+
+    unsettled = any(stages[stage]['state'] != 'submitted' for stage in RECORDS) or not physical or not financial
+    if not items and (unsettled or physical.status != 'available' or financial.status != 'available'):
+        add('records_incomplete', 'medium', 'The records or results for this day are not complete.')
+    return sorted(items, key=lambda item: SEVERITIES.index(item['severity']))
+
+
+def fuel_findings(add, payload, tanks, product):
+    for tank in payload.get('tank_groups', []):
+        if product and tank.get('product') != product: continue
+        difference = tank.get('raw_difference')
+        if tank.get('raw_within_tolerance') is not False or difference is None: continue
+        value, label = Decimal(difference), tanks.get(tank['tank'], f"Tank {tank['tank']}")
+        short = value < 0
+        message = (f'{label}: {litres(value)} left the tank without passing through the pumps.' if short
+                   else f'{label}: the pumps recorded {litres(value)} more than left the tank.')
+        sold, metered = tank.get('sales_related_tank_volume'), tank.get('chargeable_pump_volume')
+        if sold is not None and metered is not None and Decimal(metered) - Decimal(sold) != value:
+            rest = Decimal(metered) - Decimal(sold)
+            message += (f' After the recorded own use and returns, {litres(rest)} is unexplained.' if rest
+                        else ' The recorded own use and returns explain all of it.')
+        add('fuel_shortage' if short else 'fuel_excess', 'high' if short else 'medium', message, ('raw_physical', str(tank['tank'])),
+            litres=str(abs(value)), product=tank.get('product'), tank=tank['tank'])
+    products = {tank.get('tank'): tank.get('product') for tank in payload.get('tank_groups', [])}
+    for item in payload.get('deliveries', []):
+        fuel = products.get(item.get('tank'))
+        if product and fuel != product: continue
+        label, alert = tanks.get(item.get('tank'), f"Tank {item.get('tank')}"), ('delivery', str(item.get('id')))
+        if item.get('discrepancy') is True:
+            missing = Decimal(item['shortage'])
+            short = missing > 0
+            add('delivery_shortage' if short else 'delivery_excess', 'high' if short else 'medium',
+                f"{label}: {litres(item['purchased'])} was bought but {litres(item['received'])} was received, {litres(missing)} {'short' if short else 'over'}.",
+                alert, litres=str(abs(missing)), product=fuel, tank=item.get('tank'))
+        if item.get('attribution_valid') is False:
+            add('delivery_date', 'medium', f"{label}: a delivery is dated {item.get('delivery_date')}, not this trading day.",
+                alert, product=fuel, tank=item.get('tank'))
+
+
+def money_findings(add, payload, product):
+    compared = False
+    for row in payload.get('products', []):
+        difference = row.get('pump_shortage')
+        compared = compared or difference is not None
+        if (product and row.get('product') != product) or row.get('pump_within_tolerance') is not False: continue
+        value, fuel = Decimal(difference), FUELS.get(row['product'], row['product'])
+        short = value > 0
+        add('sales_shortfall' if short else 'sales_excess', 'high' if short else 'medium',
+            f"Recorded sales of {fuel} are {naira(value)} {'less' if short else 'more'} than the pumps show.",
+            ('pump_financial', row['product']), amount=str(abs(value)), product=row['product'])
+    if product: return
+    net = payload.get('station', {}).get('pump_net_discrepancy')
+    if not compared and net is not None and Decimal(net):
+        value = Decimal(net)
+        short = value > 0
+        add('sales_shortfall' if short else 'sales_excess', 'high' if short else 'medium',
+            f"Whole station, net of all fuels: recorded sales are {naira(value)} {'less' if short else 'more'} than the pumps show. "
+            'This cannot be split by fuel because the fuel is not known for some sales.',
+            ('pump_financial', 'station'), amount=str(abs(value)), level='station', net=True)
+    cash = payload.get('cash', {})
+    expected, difference = cash.get('expected_remaining_cash'), cash.get('cash_discrepancy')
+    if expected is not None and Decimal(expected) < 0:
+        add('negative_expected_cash', 'medium', f'Cash expenses are {naira(expected)} more than the cash sales recorded. Check where that cash came from.',
+            ('cash', ''), amount=str(abs(Decimal(expected))))
+    if difference is not None and Decimal(difference):
+        value = Decimal(difference)
+        short = value > 0
+        moved = [f'{name} {naira(amount)}' for key, name in (('repayment', 'credit repayments'), ('deposit', 'deposits'),
+                                                             ('owner_drawing', 'owner drawings'), ('imprest', 'imprest'))
+                 if (amount := cash.get('other_cash_movements', {}).get(key)) and Decimal(amount)]
+        note = f" Not counted in this figure: {', '.join(moved)}." if moved else ''
+        add('cash_shortfall' if short else 'cash_excess', 'high' if short else 'medium',
+            f"Counted cash is {naira(value)} {'less' if short else 'more'} than expected ({naira(cash['actual_remaining_cash'])} counted, "
+            f"{'-' if Decimal(expected) < 0 else ''}{naira(expected)} expected).{note}", ('cash', ''), amount=str(abs(value)))
+
+
+def price_findings(add, alerts, financial, product):
+    """Unreviewed changes, from the alert or, before one exists, from the saved result."""
+    changes = {row['product']: row for row in (financial.payload.get('price_changes_after_submission', []) if financial else [])}
+    for (kind, subject), alert in alerts.items():
+        if kind != 'price_change': continue
+        if alert.active:
+            changes[subject] = {**changes.get(subject, {}), **alert.details}
+        elif changes.get(subject, {}).get('price_id') == alert.details.get('price_id'):
+            changes.pop(subject, None)
+    for fuel, change in sorted(changes.items()):
+        if product and fuel != product: continue
+        old, new = change.get('old_price'), change.get('new_price')
+        name = FUELS.get(fuel, fuel)
+        if old is None:
+            message = f"The {name} selling price was first entered ({naira(new) if new is not None else 'no price'}) after the sales record was submitted"
+        elif old == new:
+            message = f'The {name} selling price was changed and then put back to {naira(new)} after the sales record was submitted'
+        else:
+            message = f"The {name} selling price was changed from {naira(old)} to {naira(new) if new is not None else 'no price'} after the sales record was submitted"
+        message += f" by {change.get('changed_by_name') or 'an unknown user'}."
+        message += f" Reason given: {change['reason'].strip().rstrip('.')}." if (change.get('reason') or '').strip() else ' No reason was given.'
+        before, after = change.get('at_old_price') or {}, change.get('at_new_price') or {}
+        for key, scope in (('pump_shortage', ''), ('station_pump_net_discrepancy', ' for the whole station, net')):
+            if before.get(key) is None or after.get(key) is None or (product and scope): continue
+            def says(value):
+                value = Decimal(value)
+                return f"{naira(value)} {'short' if value > 0 else 'over'}" if value else 'no difference'
+            message += f' Recorded sales against the pumps{scope}: {says(before[key])} at the old price, {says(after[key])} at the new price.'
+            break
+        add('price_change', 'high', message, ('price_change', fuel), product=fuel)

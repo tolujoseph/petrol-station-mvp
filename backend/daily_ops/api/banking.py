@@ -236,6 +236,8 @@ def reconciliation(station, day):
             financial = None
     amount = financial.payload.get('cash', {}).get('expected_bank_deposit') if financial else None
     expected = Decimal(str(amount)) if amount is not None else None
+    remaining = financial.payload.get('cash', {}).get('expected_remaining_cash') if financial else None
+    negative = any(value is not None and Decimal(str(value)) < 0 for value in (amount, remaining))
     allocations = BankAllocation.objects.filter(deposit__station=station, deposit__current=True, deposit__voided=False, trading_date=day)
     allocated = allocations.aggregate(total=Sum('amount'))['total'] or Decimal('0')
     evidence_ids = set()
@@ -262,7 +264,7 @@ def reconciliation(station, day):
             'excess': str(max(-difference, Decimal('0'))) if difference is not None else None,
             'discrepancy': str(difference) if difference is not None else None,
             'calendar': 'configured' if calendar else 'provisional_monday_friday', 'status': status,
-            'reason': 'Negative expected deposit requires review.' if expected is not None and expected < 0 else ('Current expected deposit is unavailable.' if expected is None else '')}, observation
+            'reason': 'Negative expected deposit requires review.' if negative else ('Current expected deposit is unavailable.' if expected is None else '')}, observation
 
 
 def observation_fingerprint(observation):

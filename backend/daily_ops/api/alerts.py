@@ -77,11 +77,13 @@ class AlertReviewView(APIView):
                 if existing.actor_id!=request.user.id or existing.action!=data['action'] or existing.reason!=data['reason']:
                     raise serializers.ValidationError({'idempotency_key':'Key belongs to another request or actor.'})
                 return Response({'id':existing.id,'replayed':True,'alert':detail(alert)})
-            if data['action']=='resolve' and alert.active:
+            # A price change is a past event that no correction can undo, so any review closes it.
+            if data['action']=='resolve' and alert.active and alert.kind!='price_change':
                 raise serializers.ValidationError({'action':'The detected condition is still active; acknowledge it or correct the underlying data first.'})
             event=AlertReview.objects.create(alert=alert,actor=request.user,action=data['action'],reason=data['reason'],request_key=data['idempotency_key'])
             alert.review_status='acknowledged' if data['action']=='acknowledge' else 'resolved'
-            alert.save(update_fields=['review_status','updated_at'])
+            if alert.kind=='price_change': alert.active=False
+            alert.save(update_fields=['review_status','active','updated_at'])
         return Response({'id':event.id,'replayed':False,'alert':detail(alert)},status=201)
 
 

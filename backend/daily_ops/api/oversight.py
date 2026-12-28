@@ -6,6 +6,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from ..models import FinancialCalculation, PhysicalCalculation, TradingDay
+from ..services.attention import day_attention, load_context
 from ..services.stages import official_revisions
 from .banking import reconciliation
 from .business_dates import inclusive_dates
@@ -47,6 +48,7 @@ class DailyOversightView(APIView):
         financial = {r.trading_date: r for r in FinancialCalculation.objects.filter(station=station, trading_date__range=(first, last), current=True)}
         historical = {} if station.operational_cutover else historical_days(station, first, last)
         legacy = legacy_days(station, first, last) if not product and not station.operational_cutover else {}
+        context = load_context(station, first, last)
         result = []
         for day in inclusive_dates(first, last):
             op, fin = revisions.get((day, 'operational')), revisions.get((day, 'financial'))
@@ -69,7 +71,8 @@ class DailyOversightView(APIView):
                 bank.update(financial_calculation=None, expected_deposit=None, outstanding=None,
                             excess=None, discrepancy=None, status='unavailable',
                             reason='Financial calculation does not match the current reviewed submissions.')
-            result.append({'trading_date': day, 'stages': state, 'physical': output(p), 'financial': output(f), 'banking': bank, 'historical_products': [code for code in historical.get(day, {}) if not product or code == product],
+            attention = day_attention(day, state, {'operational': op, 'financial': fin}, p, f, context, product)
+            result.append({'trading_date': day, 'stages': state, 'attention': attention, 'physical': output(p), 'financial': output(f), 'banking': bank, 'historical_products': [code for code in historical.get(day, {}) if not product or code == product],
                            'reconciliation_sources': project_day(historical.get(day, {}), p, f, product, legacy.get(day))})
         return Response({'station': station.id, 'start': start, 'end': end, 'product': product, 'count': count,
                          'page': page, 'page_size': 31, 'generated_at': timezone.now(), 'results': result})

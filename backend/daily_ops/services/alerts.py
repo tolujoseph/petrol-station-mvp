@@ -6,9 +6,12 @@ from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObl
 from .access import lock_station_for_actor
 from .stages import official_revisions
 from .stage_deadlines import submission_deadline
+from .price_history import price_changes
+from .submission_answers import ANSWER_REQUIRED
 
 
 def detected_conditions(station, day):
+    """Conditions found, and the kinds or (kind, subject) pairs this data can clear."""
     from ..api.banking import reconciliation
     from ..api.financial import pending_reviews
     if station.operational_cutover and day < station.operational_cutover:
@@ -31,8 +34,14 @@ def detected_conditions(station, day):
             add('financial_ambiguity','',revision_id=fin.id)
     physical=PhysicalCalculation.objects.filter(station=station,trading_date=day,current=True,revision=op).first() if op and not op.needs_equipment_review and not op.needs_legacy_review else None
     physical_kinds={'raw_physical','adjusted_physical','stock_movement','delivery','low_inventory'}
+    def add_incomplete(result):
+        for gap in result.payload.get('incomplete',[]):
+            add('incomplete',gap['category'] if gap['code']=='category' else gap['code'],result_id=result.id,answer=gap['code'],
+                category=gap['category'],message=gap['message'],amount=gap['amount'],fact_ids=gap['fact_ids'])
     if physical:
         payload=physical.payload
+        evaluated.add(('incomplete','deliveries'))
+        add_incomplete(physical)
         if physical.status == 'available':
             evaluated.update(physical_kinds - {'low_inventory'})
             if all(t.get('low_stock') is not None for t in payload.get('tank_groups',[])):
@@ -55,12 +64,39 @@ def detected_conditions(station, day):
     financial=FinancialCalculation.objects.filter(station=station,trading_date=day,current=True,financial_revision=fin,operational_revision=op,physical_calculation=physical).first() if fin and not fin.needs_equipment_review and not fin.needs_legacy_review else None
     if financial:
         if financial.status == 'available': evaluated.update({'expected_financial','pump_financial','cash','financial_ambiguity'})
+        evaluated.update(('incomplete',subject) for subject in
+                         ('product','payment_method','gross_cash_sales','actual_remaining_cash',*ANSWER_REQUIRED['financial']))
+        add_incomplete(financial)
+        figures=financial.payload.get('station',{})
+        for basis in ('expected','pump'):
+            kind=f'{basis}_financial'
+            compared=[p for p in financial.payload.get('products',[]) if p.get(f'{basis}_shortage') is not None]
+            net=figures.get(f'{basis}_net_discrepancy')
+            if compared:
+                evaluated.update((kind,p['product']) for p in compared)
+                evaluated.add((kind,'station'))
+            elif net is not None:
+                # No fuel can be compared, so earlier per-fuel claims no longer stand either.
+                evaluated.add(kind)
+                if Decimal(str(net)) != 0:
+                    add(kind,'station',result_id=financial.id,level='station',net=True,difference=net,tolerance=None,
+                        unattributed_sales=financial.payload.get('unallocated_sales'),
+                        note='Station-level net of all fuels. The fuel is not known for some sales, so this is not a result for any one fuel.')
         for product in financial.payload.get('products',[]):
             subject=product.get('product','')
             if product.get('expected_within_tolerance') is False: add('expected_financial',subject,result_id=financial.id,product=subject,difference=product.get('expected_shortage'),tolerance=product.get('financial_tolerance'))
             if product.get('pump_within_tolerance') is False: add('pump_financial',subject,result_id=financial.id,product=subject,difference=product.get('pump_shortage'),tolerance=product.get('financial_tolerance'))
         cash=financial.payload.get('cash',{}).get('cash_discrepancy')
+        if cash is not None: evaluated.add('cash')
         if cash is not None and Decimal(str(cash)) != 0: add('cash','',result_id=financial.id,difference=cash)
+    if fin and not fin.needs_equipment_review and not fin.needs_legacy_review:
+        # Read from price history, not the calculation, and never in `evaluated`:
+        # only a review closes it.
+        compared={row['product']:row for row in financial.payload.get('price_changes_after_submission',[])} if financial else {}
+        for change in price_changes(station,day):
+            result=compared.get(change['product'],{})
+            add('price_change',change['product'],**{key:str(value) if isinstance(value,Decimal) else value for key,value in change.items() if key!='changes'},
+                **{key:result[key] for key in ('at_old_price','at_new_price') if key in result})
     for review in pending_reviews(station,day):
         add('correction_review',review['id'],review_id=review['id'])
     if not station.operational_cutover:
@@ -91,6 +127,9 @@ def _refresh_day(station, day):
     recipients = [] if station.operational_cutover else list(NotificationRecipient.objects.filter(station=station,active=True))
     for key,details in found.items():
         alert=existing.get(key)
+        if key[0]=='price_change' and alert and alert.details.get('price_id')==details['price_id']:
+            if not alert.active: continue  # Already reviewed; only a newer change reopens it.
+            details={**alert.details,**details}
         if alert is None:
             alert=OperationalAlert.objects.create(station=station,trading_date=day,kind=key[0],subject=key[1],details=details)
         elif not alert.active:
@@ -101,7 +140,7 @@ def _refresh_day(station, day):
         for recipient in recipients:
             NotificationOutbox.objects.get_or_create(alert=alert,recipient=recipient,generation=alert.generation)
     for key,alert in existing.items():
-        if key not in found and key[0] in evaluated and alert.active:
+        if key not in found and (key[0] in evaluated or key in evaluated) and alert.active:
             alert.active=False; alert.save(update_fields=['active','updated_at'])
     return OperationalAlert.objects.filter(station=station,trading_date=day)
 

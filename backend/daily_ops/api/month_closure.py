@@ -55,6 +55,9 @@ def inspection(station, month):
             for product in f.payload.get('products',[]):
                 if product.get('expected_within_tolerance') is False or product.get('pump_within_tolerance') is False:
                     discrepancies.append({'trading_date':day.isoformat(),'type':'financial','product':product.get('product')})
+            net = f.payload.get('station',{}).get('pump_net_discrepancy')
+            if net is not None and Decimal(str(net)) != 0 and all(p.get('pump_shortage') is None for p in f.payload.get('products',[])):
+                discrepancies.append({'trading_date':day.isoformat(),'type':'financial','level':'station','net':True})
             cash = f.payload.get('cash',{}).get('cash_discrepancy')
             if cash is not None and Decimal(str(cash)) != 0:
                 discrepancies.append({'trading_date':day.isoformat(),'type':'cash'})

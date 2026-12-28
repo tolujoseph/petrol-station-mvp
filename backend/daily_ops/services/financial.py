@@ -11,9 +11,54 @@ from .access import lock_station_for_actor
 from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
 from .financial_facts import effective_facts
+from .price_history import price_changes
+from .submission_answers import NAMES, unanswered_categories
 
 ZERO = Decimal('0')
 SALES = {'gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales'}
+OTHER_CASH_MOVEMENTS = ('repayment', 'deposit', 'owner_drawing', 'imprest')
+
+
+def incomplete_answers(revision, facts, unknown_expenses):
+    """What the submitted record leaves unknown, in the manager's own terms."""
+    def entry(code, category, message, rows=()):
+        return {'code': code, 'category': category, 'message': message,
+                'amount': sum((f.amount for f in rows), ZERO) if rows else None, 'fact_ids': [f.id for f in rows]}
+    found = []
+    unattributed = [f for f in facts if f.classification in SALES and not f.product_type and f.amount]
+    if unattributed:
+        found.append(entry('product', None, 'The fuel is not known for some sales, so sales cannot be checked for each fuel.', unattributed))
+    unpaid = [f for f in facts if f.id in unknown_expenses]
+    if unpaid:
+        found.append(entry('payment_method', 'expense', 'How some expenses were paid is not known, so the cash count cannot be checked.', unpaid))
+    recorded = {f.classification for f in facts}
+    for category in [name for name in ('gross_cash_sales', 'actual_remaining_cash') if name not in recorded] + unanswered_categories(revision):
+        found.append(entry('category', category, f'No answer was recorded for {NAMES[category]}.'))
+    return found
+
+
+def price_comparison(changes, rows, station_net):
+    """Pump comparison for each later price change, at the submitted and the current price."""
+    result, original_net = [], station_net
+    by_product = {row['product']: row for row in rows}
+    def compare(change, price_value):
+        row = by_product.get(change['product'])
+        volume = row['pump_volume'] if row else None
+        revenue = volume * price_value if volume is not None and price_value is not None else None
+        accounted = row['accounted_revenue'] if row else None
+        return {'pump_revenue': revenue, 'pump_shortage': revenue - accounted if revenue is not None and accounted is not None else None}
+    for change in changes:
+        old, new = compare(change, change['old_price']), compare(change, change['new_price'])
+        if original_net is not None and old['pump_revenue'] is not None and new['pump_revenue'] is not None:
+            original_net += old['pump_revenue'] - new['pump_revenue']
+        else:
+            original_net = None
+        result.append({**change, 'at_old_price': old, 'at_new_price': new})
+    for item in result:
+        # Station figures net every product; all changed prices are reversed together.
+        item['at_old_price']['station_pump_net_discrepancy'] = original_net
+        item['at_new_price']['station_pump_net_discrepancy'] = station_net
+    return result
 
 
 @transaction.atomic
@@ -50,7 +95,7 @@ def calculate(station, day, op, fin, physical):
         fact_types.add(f.classification)
         if f.classification == 'other':
             unresolved.append(f.id)
-        if f.classification == 'expense' and f.payment_method.strip().lower() not in noncash_methods | {'cash'}:
+        if f.classification == 'expense' and f.amount and f.payment_method.strip().lower() not in noncash_methods | {'cash'}:
             unknown_expense_methods.append(f.id)
         if f.lineage_ambiguous:
             continue
@@ -119,7 +164,7 @@ def calculate(station, day, op, fin, physical):
         diff_p = pump-accounted if pump is not None and accounted is not None else None
         tolerance = (Decimal(1000) if station.operational_cutover and day >= station.operational_cutover
                      else settings.financial_tolerance if settings else None)
-        rows.append({'product':product, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
+        rows.append({'product':product, 'pump_volume':pump_vol, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
           'selling_price':selling_source, 'landing_cost':landing_source, 'settings_id':settings.id if settings else None, 'financial_tolerance':tolerance,
           'expected_revenue':expected, 'pump_revenue':pump, 'accounted_revenue':accounted,
           'expected_shortage':diff_e, 'pump_shortage':diff_p,
@@ -161,20 +206,25 @@ def calculate(station, day, op, fin, physical):
         return False
     def direction(key, sign):
         return sum((max(sign * r[key], ZERO) for r in rows), ZERO) if physical_complete and rows and all(r[key] is not None for r in rows) else None
+    station_net = station_pump-accounted if station_pump is not None and accounted is not None else None
+    # With any sale unattributed there is no product comparison, only the station's net figure (R17).
+    comparison_level = ('product' if any(r['accounted_revenue'] is not None for r in rows)
+                        else 'station' if accounted is not None and unallocated_sales else None)
+    other_cash = {kind: sum((a[kind] for a in amounts.values()), ZERO) for kind in OTHER_CASH_MOVEMENTS if kind in fact_types}
     return serial({'status':'available' if complete else 'partial', 'reasons':reasons, 'products':rows,
+      'incomplete':incomplete_answers(fin, included, unknown_expense_methods) if fin else [],
+      'price_changes_after_submission':price_comparison(price_changes(station, day), rows, station_net) if fin else [],
       'coverage':{'known':coverage_known, 'physical_complete':physical_complete, 'applicable_products':sorted(source_products)},
       'known_product_subtotals':{key:subtotal(key) for key in ('expected_revenue','pump_revenue','sales_fuel_cost','non_sales_fuel_expense','expected_gross_profit','pump_gross_profit')},
-      'facts':[{'id':f.id,'source_fact':f.source_fact_id,'lineage_ambiguous':f.lineage_ambiguous,'source_link_untrusted':f.source_link_untrusted,'financial_effect':f.financial_effect,'classification':f.classification,'field_version':f.field_version_id,'field_name':f.field_version.name if f.field_version_id else None,'product':f.product_type,'amount':f.amount} for f in facts],
+      'facts':[{'id':f.id,'source_fact':f.source_fact_id,'lineage_ambiguous':f.lineage_ambiguous,'source_link_untrusted':f.source_link_untrusted,'financial_effect':f.financial_effect,'classification':f.classification,'field_version':f.field_version_id,'field_name':f.field_version.name if f.field_version_id else None,'product':f.product_type,'product_unknown':f.product_unknown,'amount':f.amount} for f in facts],
       'ambiguous_lineage_fact_ids':[f.id for f in ambiguous_facts],
       'unresolved_fact_ids':unresolved, 'shared_operating_expenses':shared['expense'] if fin and not unknown_all and not any(not f.product_type for f in ambiguous_expenses) else None,
       'unallocated_sales':unallocated_sales if gross_present and not unknown_all and not any(not f.product_type for f in ambiguous_sales) else None,
       'known_financial_subtotals':{'accounted_revenue':sum((sum((a[k] for k in SALES), ZERO) for a in amounts.values()), ZERO) if fin else None, 'operating_expenses':sum((a['expense'] for a in amounts.values()), ZERO) if fin else None, 'cash_paid_expenses':cash_expense if fin else None},
-      'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':expected_cash-actual_cash if expected_cash is not None and actual_cash is not None else None,'expected_bank_deposit':expected_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
-      'station':{'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,
-        'expected_shortage':station_expected-accounted if station_expected is not None and accounted is not None else None,
-        'pump_shortage':station_pump-accounted if station_pump is not None and accounted is not None else None,
+      'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':expected_cash-actual_cash if expected_cash is not None and actual_cash is not None else None,'expected_bank_deposit':expected_cash if expected_cash is None or expected_cash >= ZERO else None,'other_cash_movements':other_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
+      'station':{'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,'sales_comparison_level':comparison_level,
         'expected_net_discrepancy':station_expected-accounted if station_expected is not None and accounted is not None else None,
-        'pump_net_discrepancy':station_pump-accounted if station_pump is not None and accounted is not None else None,
+        'pump_net_discrepancy':station_net,
         'expected_shortages':direction('expected_shortage', 1), 'expected_excesses':direction('expected_shortage', -1),
         'pump_shortages':direction('pump_shortage', 1), 'pump_excesses':direction('pump_shortage', -1),
         'expected_anomaly':anomaly(expected_assessments), 'pump_anomaly':anomaly(pump_assessments),
