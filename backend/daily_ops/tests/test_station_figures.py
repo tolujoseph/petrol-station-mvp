@@ -10,13 +10,19 @@ from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.test import TestCase
 from django.utils import timezone
-from daily_ops.models import (AccountingMonthEvent, FinancialCalculation, FinancialFieldVersion, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
+from daily_ops.models import (AccountingMonthEvent, EquipmentSnapshot, FinancialCalculation, FinancialFieldVersion, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
                               ProductSettings, RecalculationObligation, StageMovement, Station)
 from daily_ops.services.alerts import refresh_day
 from daily_ops.tests.petrol_station import DAY, PetrolStation
 
 
 class FigureCase(PetrolStation, TestCase):
+    TANK_CAPACITY = None
+
+    def setUp(self):
+        super().setUp()
+        if self.TANK_CAPACITY: EquipmentSnapshot.objects.update(tank_capacities={str(self.tank.id): self.TANK_CAPACITY})
+
     def money_is(self, value, expected):
         self.assertIsNotNone(value)
         self.assertEqual(Decimal(value), Decimal(expected))
@@ -26,6 +32,7 @@ class FigureCase(PetrolStation, TestCase):
 
 
 class KnownStationTests(FigureCase):
+    TANK_CAPACITY = '33000'
     def test_complete_answers_give_the_hand_worked_result_without_asking_for_a_calculation(self):
         self.openings()
         submitted = self.pumps_and_tank()
@@ -542,6 +549,7 @@ class PilotMonthClosureTests(FigureCase):
 
 
 class BlankLineTests(FigureCase):
+    TANK_CAPACITY = '33000'
     def setUp(self):
         super().setUp()
         ProductReconciliationSettings.objects.update(calibration_rate=0)  # So 100 L pumped and 100 L gone agree on every measure.
@@ -637,6 +645,7 @@ class BlankLineTests(FigureCase):
 
 
 class ZeroAmountTests(FigureCase):
+    TANK_CAPACITY = '33000'
     def zero_day(self, sale='0', spent='0'):
         # 100 L x 900 = 90,000 cash; the other rows say nothing beyond their amount.
         return self.create(DAY, 'financial'), [

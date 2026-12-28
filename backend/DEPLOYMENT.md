@@ -72,6 +72,19 @@ stay in history. If a day fails, its earlier result stays current and the comman
 exits with an error. Days in a closed month are listed and left alone. Repeating
 the command changes nothing already replaced.
 
+### Before the pilot: record every tank's capacity
+
+Record the capacity of every tank before the first pilot day. Without it an impossible
+tank reading or delivery cannot be told from a real one, and the owner sees
+`tank_capacity_missing` for that tank each day.
+
+### Do not reverse migrations 0072 to 0074
+
+Reversing 0074 deletes the record of withdrawn meter replacements, so withdrawn ones
+would apply again. Reversing below 0072 also deletes the "none" and "Not sure" answers
+and the replaced-meter marks. If the database must go back, restore the backup taken
+before the migration instead of reversing it.
+
 ### Schedule the calculation retry
 
 One request recalculates at most 14 later days, and a failed calculation stays pending.

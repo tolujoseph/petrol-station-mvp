@@ -253,7 +253,7 @@ def calculate(station, day, op, fin, physical):
         diff_p = pump-accounted if pump is not None and accounted is not None else None
         tolerance = (Decimal(1000) if station.operational_cutover and day >= station.operational_cutover
                      else settings.financial_tolerance if settings else None)
-        rows.append({'product':product, 'pump_volume':pump_vol, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
+        rows.append({'product':product, 'reading_impossible':bool(p and p.get('reading_impossible')), 'pump_volume':pump_vol, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
           'selling_price':selling_source, 'landing_cost':landing_source, 'settings_id':settings.id if settings else None, 'financial_tolerance':tolerance,
           'expected_revenue':expected, 'pump_revenue':pump, 'pump_revenue_at_least':pump_least, 'accounted_revenue':accounted,
           'expected_shortage':diff_e, 'pump_shortage':diff_p,
@@ -319,7 +319,7 @@ def calculate(station, day, op, fin, physical):
       'unallocated_sales':unallocated_sales if gross_present and not unknown_all and not any(not f.product_type for f in ambiguous_sales) else None,
       'known_financial_subtotals':{'accounted_revenue':sum((sum((a[k] for k in SALES), ZERO) for a in amounts.values()), ZERO) if fin else None, 'operating_expenses':sum((a['expense'] for a in amounts.values()), ZERO) if fin else None, 'cash_paid_expenses':cash_expense if fin else None},
       'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':cash_difference,'cash_shortage_at_least':cash_bound,'cash_shortage_before_uncertain':cash_before,'expected_bank_deposit':expected_cash if expected_cash is None or expected_cash >= ZERO else None,'other_cash_movements':other_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
-      'station':{'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,'sales_comparison_level':comparison_level,
+      'station':{'reading_impossible':any(r['reading_impossible'] for r in rows),'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,'sales_comparison_level':comparison_level,
         'expected_net_discrepancy':station_expected-accounted if station_expected is not None and accounted is not None else None,
         'pump_net_discrepancy':station_net, 'pump_net_shortage_at_least':net_bound, 'pump_net_shortage_before_uncertain':sales_before,
         'expected_shortages':direction('expected_shortage', 1), 'expected_excesses':direction('expected_shortage', -1),

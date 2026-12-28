@@ -59,10 +59,10 @@ def detected_conditions(station, day):
             if tank.get('raw_shortage_at_least_exceeds_tolerance'):
                 add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference='-'+tank['raw_shortage_at_least'],at_least=True,
                     basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
-            if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
+            if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'),**({'reading_impossible':True} if tank.get('pumped_above_stock') else {}))
             if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
-            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])) or tank.get('movements_exceeding_fuel') or (tank.get('tank_movement_at_most') or '').startswith('-') or above_capacity(tank):
-                add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'),exceeding=tank.get('movements_exceeding_fuel',[]),**({'above_capacity':found_above} if (found_above:=above_capacity(tank)) else {}))
+            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])) or tank.get('movements_exceeding_fuel') or (tank.get('tank_movement_at_most') or '').startswith('-') or above_capacity(tank) or tank.get('pumped_above_stock'):
+                add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'),exceeding=tank.get('movements_exceeding_fuel',[])+([{'basis':'stock',**tank['pumped_above_stock']}] if tank.get('pumped_above_stock') else []),**({'above_capacity':found_above} if (found_above:=above_capacity(tank)) else {}))
             if tank.get('low_stock') is True: add('low_inventory',subject,result_id=physical.id,tank=subject,product=tank.get('product'),closing=tank.get('closing'),threshold=tank.get('low_stock_threshold'))
         for row in payload.get('products',[]):
             evaluated.add(('stock_movement',row['product']))
@@ -102,12 +102,12 @@ def detected_conditions(station, day):
                 value,least=(station_finding(financial.payload) or (0,False)) if basis=='pump' else (Decimal(str(net)),False)
                 if value:
                     add(kind,'station',result_id=financial.id,level='station',net=True,difference=str(value),tolerance=None,
-                        unattributed_sales=financial.payload.get('unallocated_sales'),**({'at_least':True} if least else {}),
+                        unattributed_sales=financial.payload.get('unallocated_sales'),**({'at_least':True} if least else {'reading_impossible':True} if basis=='pump' and figures.get('reading_impossible') else {}),
                         note='Station-level net of all fuels. The fuel is not known for some sales, so this is not a result for any one fuel.')
         for product in financial.payload.get('products',[]):
             subject=product.get('product','')
             if product.get('expected_within_tolerance') is False: add('expected_financial',subject,result_id=financial.id,product=subject,difference=product.get('expected_shortage'),tolerance=product.get('financial_tolerance'))
-            if product.get('pump_within_tolerance') is False: add('pump_financial',subject,result_id=financial.id,product=subject,difference=product.get('pump_shortage'),tolerance=product.get('financial_tolerance'))
+            if product.get('pump_within_tolerance') is False: add('pump_financial',subject,result_id=financial.id,product=subject,difference=product.get('pump_shortage'),tolerance=product.get('financial_tolerance'),**({'reading_impossible':True} if product.get('reading_impossible') else {}))
         cash=financial.payload.get('cash',{}).get('cash_discrepancy')
         cash_bound=financial.payload.get('cash',{}).get('cash_shortage_at_least')
         if cash is not None or cash_bound is not None: evaluated.add('cash')

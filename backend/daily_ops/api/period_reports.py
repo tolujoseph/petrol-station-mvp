@@ -124,7 +124,7 @@ class PeriodReportView(APIView):
         groups={}
         for day in inclusive_dates(start, end):
             key=period_key(day,group)
-            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[], 'projection':[]})
+            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[], 'reading_impossible_dates':[], 'projection':[]})
             bucket['end']=day; bucket['days']+=1
             op,fin=revisions.get((day,'operational')),revisions.get((day,'financial'))
             op_ok=bool(op and not op.needs_equipment_review and not op.needs_legacy_review)
@@ -138,6 +138,8 @@ class PeriodReportView(APIView):
                     or f.physical_calculation_id!=(p.id if p else None)): f=None
             bucket['projection'].append(project_day(history.get(day, {}), p, f, product, legacy.get(day)))
             p_data=next((item for item in p.payload.get('products',[]) if item.get('product')==product),{}) if p and product else (p.payload.get('station_totals',{}) if p else {})
+            if p and any(item.get('reading_impossible') for item in p.payload.get('products',[]) if not product or item.get('product')==product):
+                bucket['reading_impossible_dates'].append(day.isoformat())
             f_data=product_financial(f.payload,product) if f and product else (f.payload.get('station',{}) if f else {})
             for name in FINANCIAL: bucket['metrics']['financial.'+name].append(number(f_data.get(name)))
             if p and not raw_basis_applies(p.payload):
@@ -165,6 +167,7 @@ class PeriodReportView(APIView):
                     metrics[f'financial.{method}_net_before_shared']=metrics.pop(f'financial.{method}_net_profit')
             output.append({'period':key,'start':bucket['start'],'end':bucket['end'],'days':bucket['days'],
                            'missing_stage_dates':bucket['missing_stage_dates'],
+                           'reading_impossible_dates':bucket['reading_impossible_dates'],
                            'metrics':metrics,
                            **({'source_coverage': project_period(bucket['projection'], bucket['days'] * (1 if product else 2), bucket['days']),
                                **({'daily_sources': bucket['projection'][0]} if group == 'daily' else {})} if any(bucket['projection']) else {})})

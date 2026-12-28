@@ -5,9 +5,9 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.db import transaction
-from daily_ops.models import (EquipmentSnapshot, PhysicalCalculation, ProductPrice, PumpTankMapping, RecalculationObligation, StageDelivery, StageFinancialFact,
+from daily_ops.models import (EquipmentSnapshot, Nozzle, PhysicalCalculation, ProductPrice, Pump, PumpTankMapping, RecalculationObligation, StageDelivery, StageFinancialFact,
                               StageMovement, StageReading, StageRevision, Tank, VerifiedOpening)
-from daily_ops.services import financial, physical
+from daily_ops.services import attention, financial, physical
 from daily_ops.services.processing import process_outstanding
 from daily_ops.tests.petrol_station import DAY, NO_SALES
 from daily_ops.tests.test_review_findings import NEXT, ReviewCase
@@ -203,47 +203,67 @@ class SmallerFindingTests(ThirdReviewCase):
 class TruthTests(ThirdReviewCase):
     """Random days whose truth is chosen first, then recorded with mistakes.
 
-    Readings, answers and amounts are only wrong where the record itself shows a contradiction
-    or doubt: that is what each least figure is documented to survive.
+    The station has two petrol tanks, each with its own pump, and a diesel tank. A claimed
+    shortage may pass the truth only if it is marked as resting on an impossible reading,
+    and every impossible reading must be named by a high entry. A tank of unknown capacity
+    is excused, because there an impossible reading cannot be told from a possible one.
     """
     PRICES = {'PMS': 900, 'AGO': 1000}
+    IMPOSSIBLE = ('opening', 'closing', 'delivery', 'purchase', 'meter')
 
     def setUp(self):
-        super().setUp(); self.add_diesel(); self.cash_only('1', '1'); self.unused = {'PMS': self.spare(), 'AGO': Tank.objects.create(station=self.station, label='Spare D', product_type='AGO')}
-        self.capacity()
+        super().setUp(); self.add_diesel(); self.cash_only('1', '1')
         self.op, self.fin = self.official(stage='operational'), self.official()
+        other = Tank.objects.create(station=self.station, label='Petrol 2', product_type='PMS')
+        pump = Pump.objects.create(station=self.station, label='P2', product_type='PMS'); nozzle = Nozzle.objects.create(pump=pump, label='P2N1')
+        mapping = PumpTankMapping.objects.create(pump=pump, tank=other, effective_from='2026-01-01', recorded_by=self.owner)
+        StageReading.objects.create(revision=self.op, tank=other, opening=0, closing=0); StageReading.objects.create(revision=self.op, nozzle=nozzle, mapping=mapping, opening=0, closing=0)
+        snapshot = EquipmentSnapshot.objects.latest('id')
+        EquipmentSnapshot.objects.update(nozzle_ids=[*snapshot.nozzle_ids, nozzle.id], tank_ids=[*snapshot.tank_ids, other.id])
+        self.unused = {'PMS': self.spare(), 'AGO': Tank.objects.create(station=self.station, label='Spare D', product_type='AGO')}
         StageRevision.objects.filter(pk=self.fin.pk).update(confirmed_none=NO_SALES); StageRevision.objects.filter(pk=self.op.pk).update(confirmed_none=['deliveries'])
-        self.op.refresh_from_db(); self.fin.refresh_from_db(); self.fin.financial_facts.all().delete()
+        self.fin.refresh_from_db(); self.fin.financial_facts.all().delete()
+        # One nozzle per tank: the second petrol nozzle of the first pump stays still.
+        self.tanks = [(self.tank, self.nozzle), (other, nozzle)]
+        diesel = self.op.readings.get(nozzle__pump__product_type='AGO').nozzle
+        self.tanks.append((self.op.readings.get(tank__product_type='AGO').tank, diesel))
+        StageReading.objects.filter(revision=self.op).update(opening=0, closing=0)
 
-    def fuel(self, rng, tank, nozzle, faults):
-        """Record one tank's day; returns the litres truly missing and truly sold."""
+    def fuel(self, rng, tank, nozzle, faults, strays):
+        """Record one tank's day; returns the litres truly missing, truly sold, booked elsewhere, and the readings no tank could give."""
         def upto(limit): return rng.choice((0, rng.randint(0, limit)))
         opening, pumped, delivered = rng.randint(2000, 15000), rng.randint(0, 600), upto(4000)
         returned = upto(pumped); metered = upto(pumped - returned); direct, missing = upto(700), upto(300)
         closing = opening + delivered + returned - pumped - direct - missing
         moves = [('return', returned, True), ('generator', metered, True), ('vehicle', direct, False)]
-        shown = {'opening': opening, 'closing': closing, 'meter': pumped, 'delivered': delivered}
-        product, booked, day = tank.product_type, tank, DAY
-        if 'closing' in faults: shown['closing'] = closing * 10 + 20001
-        if 'opening' in faults: shown['opening'] = opening * 10 + 20001
-        if 'delivery' in faults and delivered: shown['delivered'] = delivered * 10 + 20001
-        if 'meter' in faults: shown['meter'] = pumped + 100000
-        if 'omitted' in faults: shown['delivered'] = 0
+        shown = {'opening': opening, 'closing': closing, 'meter': pumped, 'delivery': delivered}
+        product, booked, day, impossible = tank.product_type, tank, DAY, {}
+        for name in ('opening', 'closing', 'delivery'):
+            if name in faults and (delivered or name != 'delivery'): shown[name] = impossible[name] = shown[name] * 10 + 20001
+        bought = shown['delivery']
+        if 'purchase' in faults and delivered: bought = impossible['purchase'] = delivered * 100 + 200001
+        if 'omitted' in faults: shown['delivery'] = 0
         if 'date' in faults: day = '2026-01-31'
         if 'phantom' in faults: StageDelivery.objects.create(revision=self.op, tank=tank, delivery_date='2026-01-31', purchased=700, received=700)
-        # A direct use called metered is only visible when the claims pass the meter.
-        if 'tick' in faults and returned + metered + direct > shown['meter']: moves[2] = ('vehicle', direct, True)
+        if 'meter' in faults:
+            # More than this tank can have held, but often less than the other petrol tank holds.
+            most = 100000 if impossible or strays else opening + delivered + returned + 700
+            shown['meter'] = impossible['meter'] = most * 105 // 100 + 1
+        # A direct use called metered is only visible when the claims on this tank pass its meter.
+        if 'tick' in faults and not faults & {'stray0', 'stray1', 'stray2'} and returned + metered + direct > shown['meter']: moves[2] = ('vehicle', direct, True)
         if 'untied' in faults: moves[0] = ('return', returned, False)
         if 'absurd' in faults:
             index = rng.randint(0, 2); kind, quantity, through = moves[index]; moves[index] = (kind, quantity + 1000000, through)
         for index, (kind, quantity, through) in enumerate(moves):
             StageMovement.objects.create(revision=self.op, tank=self.unused[product] if f'stray{index}' in faults else tank, kind=kind, quantity=quantity, through_nozzle=through)
-        if shown['delivered']:
-            if 'stray3' in faults: booked = self.unused[product]
-            StageDelivery.objects.create(revision=self.op, tank=booked, delivery_date=day, purchased=shown['delivered'], received=shown['delivered'])
+        if shown['delivery']:
+            if 'stray3' in faults: booked = self.unused[product]; impossible.pop('delivery', None); impossible.pop('purchase', None)
+            StageDelivery.objects.create(revision=self.op, tank=booked, delivery_date=day, purchased=bought, received=shown['delivery'])
+        else:
+            impossible.pop('delivery', None); impossible.pop('purchase', None)
         StageReading.objects.filter(revision=self.op, tank=tank).update(opening=shown['opening'], closing=shown['closing'])
         StageReading.objects.filter(revision=self.op, nozzle=nozzle).update(opening=0, closing=shown['meter'])
-        return missing, pumped - returned - metered
+        return {'missing': missing, 'sold': pumped - returned - metered, 'elsewhere': direct if 'stray2' in faults else 0, 'impossible': impossible}
 
     def fact(self, rng, faults, kind, amount, product='', **extra):
         if amount <= 0: return
@@ -253,44 +273,150 @@ class TruthTests(ThirdReviewCase):
         if kind == 'expense' and 'payment' in faults: extra['payment_method'] = 'unknown'
         StageFinancialFact.objects.create(revision=self.fin, classification=kind, amount=amount, product_type=product, **extra)
 
-    def test_least_figures_never_pass_the_truth(self):
-        rng, given = random.Random(20260201), dict.fromkeys(('litres', 'sales', 'station', 'cash'), 0)
-        exactly = dict(given)
-        fuel_faults = ['closing', 'opening', 'delivery', 'meter', 'omitted', 'date', 'phantom', 'tick', 'untied', 'absurd', 'stray0', 'stray1', 'stray2', 'stray3']
-        money_faults = ['fuel unknown', 'lineage', 'other', 'payment']
-        def check(name, least, truth, case):
-            if least is None: return
-            given[name] += 1; exactly[name] += Decimal(least) == truth
-            self.assertLessEqual(Decimal(least), truth, (name, case))
-        for number in range(300):
-            with transaction.atomic():
-                missing, short, recorded, cases = {}, {}, 0, []
-                money = set(rng.sample(money_faults, rng.randint(0, 2)))
-                tanks = {row.tank.product_type: row.tank for row in self.op.readings.filter(tank__isnull=False).select_related('tank')}
-                cash = 0
-                for product, tank in tanks.items():
-                    faults = set(rng.sample(fuel_faults, rng.randint(0, 3))); cases.append((product, sorted(faults)))
-                    nozzle = self.op.readings.filter(nozzle__pump__product_type=product).order_by('id').first().nozzle
-                    StageReading.objects.filter(revision=self.op, nozzle__pump__product_type=product).update(opening=0, closing=0)
-                    missing[tank.id], sold = self.fuel(rng, tank, nozzle, faults)
-                    value = sold * self.PRICES[product]
-                    short[product] = rng.choice((0, rng.randint(0, value))); paid = value - short[product]
-                    by_cash = rng.randint(0, paid); by_pos = rng.randint(0, paid - by_cash); cash += by_cash
-                    for kind, amount in (('gross_cash_sales', by_cash), ('pos_sales', by_pos), ('credit_sales', paid - by_cash - by_pos)):
-                        self.fact(rng, money, kind, amount, product)
-                spent = rng.randint(0, cash); gone = rng.choice((0, rng.randint(0, cash - spent)))
-                self.fact(rng, money, 'expense', spent, payment_method='cash')
-                # Both answers are always present, so a least figure can be worked out.
-                StageFinancialFact.objects.create(revision=self.fin, classification='gross_cash_sales', amount=0, product_type='PMS')
-                StageFinancialFact.objects.create(revision=self.fin, classification='actual_remaining_cash', amount=cash - spent - gone)
-                case = (number, cases, sorted(money))
-                fuel = physical.calculate(self.op)
-                result = financial.calculate(self.station, self.op.day.trading_date, self.op, self.fin,
-                                             PhysicalCalculation(station=self.station, trading_date=self.op.day.trading_date, revision=self.op, payload=fuel))
-                for tank in fuel['tank_groups']: check('litres', tank['raw_shortage_at_least'], missing[tank['tank']], case)
-                for row in result['products']: check('sales', row['pump_shortage_at_least'], short[row['product']], case)
-                check('station', result['station']['pump_net_shortage_at_least'], sum(short.values()), case)
-                check('cash', result['cash']['cash_shortage_at_least'], gone, case)
-                transaction.set_rollback(True)
-        # The comparison means something only if figures are given, and some are the whole truth.
-        for name in given: self.assertGreater(given[name], 20, given); self.assertGreater(exactly[name], 0, exactly)
+    def one_day(self, rng, seen):
+        fuel_faults = [*self.IMPOSSIBLE, 'omitted', 'date', 'phantom', 'tick', 'untied', 'absurd', 'stray0', 'stray1', 'stray2', 'stray3']
+        money = set(rng.sample(['fuel unknown', 'lineage', 'other', 'payment'], rng.choice((0, 0, 1, 2))))
+        # Often one impossible reading on an otherwise plain day, as a manager would mistype it.
+        plain = rng.random() < .4
+        chosen = [set() for _ in self.tanks] if plain else [set(rng.sample(fuel_faults, rng.randint(0, 3))) for _ in self.tanks]
+        if plain: rng.choice(chosen).add(rng.choice(self.IMPOSSIBLE))
+        unknown = {tank.id for tank, _ in self.tanks if rng.random() < .15}
+        EquipmentSnapshot.objects.update(tank_capacities={str(tank.id): None if tank.id in unknown else '20000' for tank, _ in self.tanks})
+        op = StageRevision.objects.get(pk=self.op.pk)
+        truth = {tank.id: self.fuel(rng, tank, nozzle, faults, any('stray3' in item for item in chosen)) for (tank, nozzle), faults in zip(self.tanks, chosen)}
+        blind = {pk for pk in unknown if truth[pk]['impossible']}
+        product_of = {tank.id: tank.product_type for tank, _ in self.tanks}
+        short, cash = {}, 0
+        for product, unit in self.PRICES.items():
+            value = sum(row['sold'] for pk, row in truth.items() if product_of[pk] == product) * unit
+            short[product] = rng.choice((0, rng.randint(0, value))); paid = value - short[product]
+            by_cash = rng.randint(0, paid); by_pos = rng.randint(0, paid - by_cash); cash += by_cash
+            for kind, amount in (('gross_cash_sales', by_cash), ('pos_sales', by_pos), ('credit_sales', paid - by_cash - by_pos)):
+                self.fact(rng, money, kind, amount, product)
+        spent = rng.randint(0, cash); gone = rng.choice((0, rng.randint(0, cash - spent)))
+        self.fact(rng, money, 'expense', spent, payment_method='cash')
+        # Both answers are always present, so a figure can be worked out.
+        StageFinancialFact.objects.create(revision=self.fin, classification='gross_cash_sales', amount=0, product_type='PMS')
+        StageFinancialFact.objects.create(revision=self.fin, classification='actual_remaining_cash', amount=cash - spent - gone)
+        day = op.day.trading_date
+        fuel = physical.calculate(op)
+        result = financial.calculate(self.station, day, op, self.fin, PhysicalCalculation(station=self.station, trading_date=day, revision=op, payload=fuel))
+        entries, names = [], {tank.id: tank.label for tank, _ in self.tanks}
+        def add(code, severity, message, alert=None, **values): entries.append({'code': code, 'severity': severity, 'message': message, **values})
+        attention.fuel_findings(add, fuel, names, None); attention.capacity_missing(add, fuel, names, None); attention.money_findings(add, result, None)
+
+        blind_fuels = {product_of[pk] for pk in blind}
+        for item in entries:
+            code, flagged = item['code'], item.get('reading_impossible')
+            if code == 'fuel_shortage':
+                kind, claimed, true, excused = 'litres', item['litres'], truth[item['tank']]['missing'], item['tank'] in blind
+                if item.get('booked_elsewhere') and not item.get('at_least'): true += sum(row['elsewhere'] for pk, row in truth.items() if product_of[pk] == item['product'])
+            elif code == 'delivery_shortage':
+                kind, claimed, true, excused = 'delivery', item['litres'], 0, item['tank'] in blind or item['tank'] not in truth
+            elif code == 'sales_shortfall' and item.get('product'):
+                kind, claimed, true, excused = 'sales', item['amount'], short[item['product']], item['product'] in blind_fuels
+            elif code == 'sales_shortfall':
+                kind, claimed, true, excused = 'station', item['amount'], sum(short.values()), bool(blind)
+            elif code == 'cash_shortfall':
+                kind, claimed, true, excused = 'cash', item['amount'], gone, False
+            else: continue
+            kind += ' least' if item.get('at_least') else ' exact'
+            seen[kind] = seen.get(kind, 0) + 1
+            if flagged:
+                seen['flagged'] = seen.get('flagged', 0) + 1; self.assertIn('not possible', item['message'])
+            elif not excused:
+                self.assertLessEqual(Decimal(claimed), true, (kind, item['message']))
+        for row in result['products']:
+            if row['pump_shortage_at_least'] is not None and row['product'] not in blind_fuels: self.assertLessEqual(Decimal(row['pump_shortage_at_least']), short[row['product']])
+        if (least := result['station']['pump_net_shortage_at_least']) is not None and not blind:
+            seen['station figure'] = seen.get('station figure', 0) + 1; self.assertLessEqual(Decimal(least), sum(short.values()))
+        for row in fuel['products']:
+            if row['raw_shortages'] is not None and row['product'] not in blind_fuels:
+                self.assertLessEqual(Decimal(row['raw_shortages']), sum(item['missing'] for pk, item in truth.items() if product_of[pk] == row['product']))
+        high = [item for item in entries if item['severity'] == 'high']
+        for pk, row in truth.items():
+            if pk in unknown:
+                self.assertEqual([item['severity'] for item in entries if item['code'] == 'tank_capacity_missing' and item['tank'] == pk], ['low'])
+                continue
+            for name, value in row['impossible'].items():
+                seen[name] = seen.get(name, 0) + 1
+                code = 'movement_exceeds_fuel' if name == 'meter' else 'reading_above_capacity'
+                self.assertTrue([item for item in high if item['code'] == code and item.get('tank') == pk and Decimal(item['litres']) == value], (name, value, 'is not named'))
+
+    def test_no_claimed_shortage_passes_the_truth_unmarked(self):
+        rng, seen = random.Random(20260201), {}
+        for number in range(500):
+            state = rng.getstate()
+            with self.subTest(number=number), transaction.atomic():
+                self.one_day(rng, seen); transaction.set_rollback(True)
+            # A failing day must not change the days after it.
+            rng.setstate(state); rng.seed(rng.random())
+        # The comparison means something only if every kind of claim and mistake comes up.
+        for name in (*self.IMPOSSIBLE, 'litres exact', 'litres least', 'sales exact', 'sales least', 'station exact', 'station least', 'station figure', 'cash exact', 'cash least', 'flagged'):
+            self.assertGreater(seen.get(name, 0), 5, (name, seen))
+
+
+class ImpossibleInputTests(ThirdReviewCase):
+    def test_impossible_delivery_leaves_only_the_impossible_reading(self):
+        # 12,400 + 2,400 - 700 = 14,100: nothing is missing. The delivery is typed 240,000.
+        self.capacity('33000'); self.openings(tank='12400', first='0', second='0')
+        self.pumps_and_tank(tank='14100', first='700', second='0', deliveries=[{'tank': self.tank.id, 'delivery_date': DAY, 'purchased': '240000', 'received': '240000'}])
+        self.cash_only('630000', '630000')
+        item, = [row for row in self.attention() if row['severity'] in ('high', 'medium')]
+        self.assertEqual((item['code'], item['reading'], item['severity']), ('reading_above_capacity', 'delivery', 'high')); self.money_is(item['litres'], '240000')
+        result = self.physical(); tank = result['tank_groups'][0]
+        self.assertIsNone(tank['raw_difference']); self.assertIsNone(result['products'][0]['raw_shortages']); self.assertIsNone(result['station_totals']['raw_shortages'])
+        self.assertIn('Delivery exceeds historical tank capacity.', tank['reasons']); self.assertNotIn(('raw_physical', str(self.tank.id)), self.alerts())
+
+    def two_tanks(self, other='0'):
+        """Tank 1 opens at 1,000 L and closes at 800; its nozzle sold 200 L but is typed 20,000. The other holds 30,000 L."""
+        full = Tank.objects.create(station=self.station, label='Tank 2', product_type='PMS')
+        pump = Pump.objects.create(station=self.station, label='P2', product_type='PMS'); nozzle = Nozzle.objects.create(pump=pump, label='P2N1')
+        PumpTankMapping.objects.create(pump=pump, tank=full, effective_from='2026-01-01', recorded_by=self.owner)
+        EquipmentSnapshot.objects.update(tank_ids=[self.tank.id, full.id], nozzle_ids=[self.nozzle.id, self.second.id, nozzle.id]); self.capacity('33000')
+        self.openings(tank='1000', first='0', second='0')
+        VerifiedOpening.objects.create(tank=full, trading_date=DAY, reading='30000', verified_by=self.owner); VerifiedOpening.objects.create(nozzle=nozzle, trading_date=DAY, reading='0', verified_by=self.owner)
+        rev = self.patch(self.create(), confirmed_none=['deliveries'], readings=[{'tank': self.tank.id, 'closing': '800'}, {'tank': full.id, 'closing': str(30000 - int(other))},
+            {'nozzle': self.nozzle.id, 'closing': '20000'}, {'nozzle': self.second.id, 'closing': '0'}, {'nozzle': nozzle.id, 'closing': other}])
+        for row in rev['readings']: self.upload(rev, row['id'])
+        self.send(rev)
+
+    def test_impossible_meter_is_measured_against_its_own_tank(self):
+        self.two_tanks(); self.cash_only('180000', '180000', extra=[{'classification': 'other', 'amount': '1'}])
+        self.assertEqual(self.found('sales_shortfall'), []); self.assertIsNone(self.result()['products'][0]['pump_shortage_at_least'])
+        item, = self.found('movement_exceeds_fuel')
+        self.assertEqual((item['severity'], item['tank']), ('high', self.tank.id)); self.money_is(item['litres'], '20000'); self.money_is(item['moved_litres'], '1000')
+        self.assertIn(self.tank.label, item['message']); self.assertIn(('stock_movement', str(self.tank.id)), self.alerts())
+
+    def test_the_other_tanks_shortage_is_still_proved(self):
+        # Tank 2 pumped 1,000 L x 900 = 900,000; 180,000 + 1 is recorded for all petrol: 719,999 is certain.
+        self.two_tanks('1000'); self.cash_only('180000', '180000', extra=[{'classification': 'other', 'amount': '1'}])
+        item, = self.found('sales_shortfall'); self.money_is(item['amount'], '719999'); self.assertTrue(item['at_least']); self.assertNotIn('reading_impossible', item)
+
+    def test_exact_figures_on_an_impossible_meter_are_kept_and_marked(self):
+        self.two_tanks(); self.cash_only('180000', '180000')
+        # 20,000 x 900 - 180,000 = 17,820,000.
+        item, = self.found('sales_shortfall'); self.money_is(item['amount'], '17820000')
+        self.assertEqual((item['severity'], item['reading_impossible']), ('high', True)); self.assertIn('not possible', item['message']); self.assertIn('cannot be relied on', item['message'])
+        over, = self.found('fuel_excess'); self.assertTrue(over['reading_impossible']); self.assertIn('cannot be relied on', over['message'])
+        self.assertTrue(self.alerts()[('pump_financial', 'PMS')].details['reading_impossible'])
+        self.assertTrue(self.result()['products'][0]['reading_impossible']); self.assertTrue(self.result()['station']['reading_impossible'])
+
+    def test_period_report_lists_the_day(self):
+        self.two_tanks(); self.cash_only('180000', '180000'); self.as_owner()
+        for params, dates in (({}, [DAY]), ({'product': 'PMS'}, [DAY])):
+            answer = self.api.get('/api/station/reports/periods/', {'start': DAY, 'end': DAY, 'group': 'daily', **params})
+            self.assertEqual(answer.status_code, 200, answer.data); self.assertEqual(answer.data['results'][0]['reading_impossible_dates'], dates)
+
+    def test_mistyped_quantity_bought_is_marked(self):
+        # 100 L bought and received; 100,000 typed as bought.
+        self.capacity(); self.openings(tank='1000', first='0', second='0')
+        self.pumps_and_tank(tank='600', first='500', second='0', deliveries=[{'tank': self.tank.id, 'delivery_date': DAY, 'purchased': '100000', 'received': '100'}])
+        item, = self.found('delivery_shortage'); self.money_is(item['litres'], '99900'); self.assertTrue(item['reading_impossible'])
+        named, = self.found('reading_above_capacity'); self.money_is(named['litres'], '100000'); self.assertEqual(named['reading'], 'delivery')
+        self.money_is(self.physical()['tank_groups'][0]['raw_difference'], '0')
+
+    def test_missing_capacity_is_told_once_per_tank(self):
+        self.small(tank='500', sold='500'); self.cash_only('450000', '450000')
+        item, = self.attention(); self.assertEqual((item['code'], item['severity'], item['tank']), ('tank_capacity_missing', 'low', self.tank.id))
+        self.capacity(); self.recalculate(); self.assertEqual(self.attention(), [])

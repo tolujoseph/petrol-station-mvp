@@ -450,7 +450,7 @@ components:
         code:
           type: string
           enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
-                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, reading_above_capacity, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
+                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, reading_above_capacity, tank_capacity_missing, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
                  delivery_excess, delivery_date, delivery_tank_not_in_use, sales_shortfall, sales_excess, negative_expected_cash,
                  cash_shortfall, cash_excess, price_change, price_set_by_manager, correction_waiting, records_incomplete]
         severity: {type: string, enum: [high, medium, low]}
@@ -487,6 +487,7 @@ components:
               amount: {type: string}
               payment_method: {type: string}
         moved_litres: {type: string}
+        reading_impossible: {type: boolean, description: The figure rests on an impossible reading or delivery and cannot be relied on.}
         capacity: {type: string}
         reading: {type: string, enum: [opening, closing, delivery]}
         delivery: {type: integer}
