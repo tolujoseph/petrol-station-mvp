@@ -9,19 +9,14 @@ Resume here. Read `OMESH_ENGINEERING_DECISIONS.md` first, then `git status` in b
 | Stage | State |
 |---|---|
 | 0 Discovery | Done |
-| 1 Accounting integrity | Findings of three independent reviews fixed, backend c143559..7f9e683. SQLite 497 run, 20 PostgreSQL-only skipped; PostgreSQL 257 run, none skipped. Final short review in progress |
-| 2 Manager experience | Built, frontend d852a69..5d708eb. Warning for impossible readings in progress |
-| 3 Owner experience | Built, frontend 62212bb..0332520. Combined browser run against backend e9bb8b6: 87 passed, 6 historical skipped. Undo of a meter replacement and new warnings in progress |
-| 4 Engineering quality | Scripts, README, test workflows in both repositories (not yet run on GitHub), 13 unused components removed |
-| 5 Full acceptance | Not started |
+| 1 Accounting integrity | Done, backend c143559..19430c3 |
+| 2 Manager experience | Done, frontend d852a69..63203ae |
+| 3 Owner experience | Done, frontend 62212bb..e81dd4d |
+| 4 Engineering quality | Done, except deleting the obsolete `frontend/` copy (owner decision). GitHub test workflows have not run |
+| 5 Full acceptance | Done locally: see `OMESH_ACCEPTANCE_REPORT.md` |
 
 ## Open follow-ups
-- Decide whether to delete the obsolete `frontend/` copy in the backend repository. Nothing starts or tests it now.
-- Rerun every suite against the final commits of both repositories.
-- Historical browser tests (6) need the original September, October and November 2026 workbooks and any review decisions file. Only November was found by name; not opened.
-- Server gaps, not yet built: a list of proposed corrections (the page scans three months); a total for expected cash in period reports; effect preview before publishing a correction.
-
-- After the fix: a short third review limited to the shortage-hiding paths.
+See "Before production" and "Known limits" in `OMESH_ACCEPTANCE_REPORT.md`.
 
 ## Deployment notes
 - Deploy the backend with or before the frontend.
