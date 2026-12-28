@@ -44,7 +44,8 @@ class ResolutionInput(serializers.Serializer):
 
 def resolution_detail(row):
     def result(calc):
-        return {'id':calc.id,'status':calc.status,'reasons':calc.payload.get('reasons', []),'station':calc.payload.get('station'), 'cash':calc.payload.get('cash')} if calc else None
+        return {'id':calc.id,'status':calc.status,'reasons':calc.payload.get('reasons', []),'station':calc.payload.get('station'), 'cash':calc.payload.get('cash'),
+                **({'note':'Not reliable: pump figures rest on an impossible meter reading.'} if (calc.payload.get('station') or {}).get('reading_impossible') else {})} if calc else None
     verified = row.result_calculation_id and verified_impact(row, row.result_calculation)
     valid_snapshot = validate_impact(row)
     status = ('complete' if row.result_calculation.status == 'available' else 'partial') if verified else ('unavailable' if row.result_calculation_id or not valid_snapshot else row.impact_recovery_status)

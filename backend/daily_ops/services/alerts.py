@@ -120,7 +120,8 @@ def detected_conditions(station, day):
         for change in price_changes(station,day):
             result=compared.get(change['product'],{})
             add('price_change',change['product'],**{key:str(value) if isinstance(value,Decimal) else value for key,value in change.items() if key!='changes'},
-                **{key:result[key] for key in ('at_old_price','at_new_price') if key in result})
+                **{key:result[key] for key in ('at_old_price','at_new_price') if key in result},
+                **({'reading_impossible':True} if any(row.get('reading_impossible') for row in (financial.payload.get('products',[]) if financial else []) if row['product']==change['product']) else {}))
     for review in pending_reviews(station,day):
         add('correction_review',review['id'],review_id=review['id'])
     if not station.operational_cutover:

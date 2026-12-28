@@ -1,11 +1,16 @@
 """A figure worded "at least" is never more than the truth, even beside an impossible reading or answer."""
 import random
+import re
 from datetime import date, timedelta
 from decimal import Decimal
+from io import BytesIO
 from unittest.mock import patch
+from uuid import uuid4
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from django.db import transaction
-from daily_ops.models import (EquipmentSnapshot, Nozzle, PhysicalCalculation, ProductPrice, Pump, PumpTankMapping, RecalculationObligation, StageDelivery, StageFinancialFact,
+from daily_ops.models import (EquipmentSnapshot, FinancialAmbiguityResolution, FinancialCalculation, Nozzle, PhysicalCalculation, ProductPrice, Pump, PumpTankMapping, RecalculationObligation, StageDelivery, StageFinancialFact,
                               StageMovement, StageReading, StageRevision, Tank, VerifiedOpening)
 from daily_ops.services import attention, financial, physical
 from daily_ops.services.processing import process_outstanding
@@ -356,18 +361,7 @@ class TruthTests(ThirdReviewCase):
             self.assertGreater(seen.get(name, 0), 5, (name, seen))
 
 
-class ImpossibleInputTests(ThirdReviewCase):
-    def test_impossible_delivery_leaves_only_the_impossible_reading(self):
-        # 12,400 + 2,400 - 700 = 14,100: nothing is missing. The delivery is typed 240,000.
-        self.capacity('33000'); self.openings(tank='12400', first='0', second='0')
-        self.pumps_and_tank(tank='14100', first='700', second='0', deliveries=[{'tank': self.tank.id, 'delivery_date': DAY, 'purchased': '240000', 'received': '240000'}])
-        self.cash_only('630000', '630000')
-        item, = [row for row in self.attention() if row['severity'] in ('high', 'medium')]
-        self.assertEqual((item['code'], item['reading'], item['severity']), ('reading_above_capacity', 'delivery', 'high')); self.money_is(item['litres'], '240000')
-        result = self.physical(); tank = result['tank_groups'][0]
-        self.assertIsNone(tank['raw_difference']); self.assertIsNone(result['products'][0]['raw_shortages']); self.assertIsNone(result['station_totals']['raw_shortages'])
-        self.assertIn('Delivery exceeds historical tank capacity.', tank['reasons']); self.assertNotIn(('raw_physical', str(self.tank.id)), self.alerts())
-
+class ImpossibleInputCase(ThirdReviewCase):
     def two_tanks(self, other='0'):
         """Tank 1 opens at 1,000 L and closes at 800; its nozzle sold 200 L but is typed 20,000. The other holds 30,000 L."""
         full = Tank.objects.create(station=self.station, label='Tank 2', product_type='PMS')
@@ -380,6 +374,19 @@ class ImpossibleInputTests(ThirdReviewCase):
             {'nozzle': self.nozzle.id, 'closing': '20000'}, {'nozzle': self.second.id, 'closing': '0'}, {'nozzle': nozzle.id, 'closing': other}])
         for row in rev['readings']: self.upload(rev, row['id'])
         self.send(rev)
+
+
+class ImpossibleInputTests(ImpossibleInputCase):
+    def test_impossible_delivery_leaves_only_the_impossible_reading(self):
+        # 12,400 + 2,400 - 700 = 14,100: nothing is missing. The delivery is typed 240,000.
+        self.capacity('33000'); self.openings(tank='12400', first='0', second='0')
+        self.pumps_and_tank(tank='14100', first='700', second='0', deliveries=[{'tank': self.tank.id, 'delivery_date': DAY, 'purchased': '240000', 'received': '240000'}])
+        self.cash_only('630000', '630000')
+        item, = [row for row in self.attention() if row['severity'] in ('high', 'medium')]
+        self.assertEqual((item['code'], item['reading'], item['severity']), ('reading_above_capacity', 'delivery', 'high')); self.money_is(item['litres'], '240000')
+        result = self.physical(); tank = result['tank_groups'][0]
+        self.assertIsNone(tank['raw_difference']); self.assertIsNone(result['products'][0]['raw_shortages']); self.assertIsNone(result['station_totals']['raw_shortages'])
+        self.assertIn('Delivery exceeds historical tank capacity.', tank['reasons']); self.assertNotIn(('raw_physical', str(self.tank.id)), self.alerts())
 
     def test_impossible_meter_is_measured_against_its_own_tank(self):
         self.two_tanks(); self.cash_only('180000', '180000', extra=[{'classification': 'other', 'amount': '1'}])
@@ -420,3 +427,74 @@ class ImpossibleInputTests(ThirdReviewCase):
         self.small(tank='500', sold='500'); self.cash_only('450000', '450000')
         item, = self.attention(); self.assertEqual((item['code'], item['severity'], item['tank']), ('tank_capacity_missing', 'low', self.tank.id))
         self.capacity(); self.recalculate(); self.assertEqual(self.attention(), [])
+
+
+class ExportTests(ImpossibleInputCase):
+    """A printed or downloaded report says beside each figure when it cannot be relied on."""
+
+    def setUp(self):
+        super().setUp(); self.two_tanks(); self.cash_only('180000', '180000'); self.as_owner()
+
+    def rows(self, export, **params):
+        """Every row of the export: cells for a workbook, unwrapped text for a PDF."""
+        answer = self.api.get('/api/station/exports/period-report/', {'export_format': export, **params})
+        self.assertEqual(answer.status_code, 200)
+        if export == 'pdf': return ' '.join(re.sub(r'\\([()\\])', r'\1', line) for line in re.findall(r'^\((.*)\) Tj', answer.content.decode('latin-1'), re.M))
+        with ZipFile(BytesIO(answer.content)) as archive: sheet = ElementTree.fromstring(archive.read('xl/worksheets/sheet1.xml'))
+        name = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+        return [[cell.findtext(f'{name}is/{name}t') or '' for cell in row] for row in sheet.iter(f'{name}row')]
+
+    DATES = {'start': DAY, 'end': NEXT, 'group': 'custom'}
+    DOUBTED = f'Not reliable: rests on an impossible meter reading on {DAY}.'
+
+    def test_period_workbook(self):
+        rows = self.rows('xlsx', **self.DATES)
+        self.assertIn(['Read the notes: some totals in this report are incomplete or not reliable.'], rows)
+        notes = [row[2] for row in rows if row[1:2] == ['Note']]
+        self.assertEqual(notes, [f'Impossible meter reading on {DAY}. Totals that use pump figures for these dates are marked not reliable.',
+                                 f'Records are missing or need review for 1 of 2 days: {NEXT}. Totals marked incomplete leave days out.'])
+        metrics = {row[1]: row for row in rows if len(row) == 8 and row[1].startswith(('financial.', 'physical.', 'cash.'))}
+        # 20,000 x 900 - 180,000 = 17,820,000 on the one known day.
+        self.money_is(metrics['financial.pump_shortages'][4], '17820000')
+        self.assertEqual(metrics['financial.pump_shortages'][2:4] + metrics['financial.pump_shortages'][5:], ['False', 'unavailable', '1', '2', f'{self.DOUBTED} Incomplete: 1 of 2 days known.'])
+        for name in ('financial.pump_revenue', 'financial.pump_net_discrepancy', 'physical.pump_movement', 'physical.raw_excesses'): self.assertIn(self.DOUBTED, metrics[name][7], name)
+        for name in ('financial.accounted_revenue', 'cash.gross_cash_sales', 'physical.tank_movement'): self.assertEqual(metrics[name][7], 'Incomplete: 1 of 2 days known.', name)
+        series = {row[1]: row[-1] for row in rows if len(row) == 10 and row[2] == 'ordinary'}
+        self.assertEqual((series['platform_pump_revenue'], series['accounted_revenue']), (self.DOUBTED, ''))
+
+    def test_period_pdf(self):
+        text = self.rows('pdf', **self.DATES)
+        for part in ('Read the notes: some totals in this report are incomplete or not reliable.', f'Impossible meter reading on {DAY}.', f'need review for 1 of 2 days: {NEXT}.',
+                     f'| 1 | 2 | {self.DOUBTED} Incomplete: 1 of 2 days known.'): self.assertIn(part, text)
+
+    def test_period_json_and_a_fuel_that_is_not_affected(self):
+        def period(**params): return self.api.get('/api/station/reports/periods/', {**self.DATES, **params}).data['results'][0]
+        report = period()
+        self.assertEqual(report['metrics']['financial.pump_revenue']['reading_impossible_dates'], [DAY]); self.assertNotIn('reading_impossible_dates', report['metrics']['financial.accounted_revenue'])
+        self.assertEqual(len(report['notes']), 2)
+        diesel = period(product='AGO')
+        self.assertEqual((diesel['reading_impossible_dates'], len(diesel['notes'])), ([], 1))
+
+    def test_complete_reliable_period_has_no_note(self):
+        StageReading.objects.filter(nozzle=self.nozzle).update(closing='200'); self.recalculate(); self.as_owner()
+        rows = self.rows('xlsx', start=DAY, end=DAY, group='daily')
+        self.assertEqual([row for row in rows if row[1:2] == ['Note'] or row[0].startswith('Read the notes')], [])
+        self.assertEqual({row[7] for row in rows if len(row) == 8 and row[1] == 'financial.pump_revenue'}, {''})
+
+    def test_alert_and_inventory_exports(self):
+        self.alerts()
+        row, = [row for row in self.rows('xlsx', report_type='alerts', kind='pump_financial') if row[1:3] == ['pump_financial', 'PMS']]
+        self.assertEqual(row[-1], 'Not reliable: the figure rests on an impossible meter reading.')
+        self.assertIn('| Not reliable: the figure rests on an impossible meter reading.', self.rows('pdf', report_type='alerts', kind='pump_financial'))
+        StageReading.objects.filter(tank=self.tank).update(closing='90000')
+        stock = {row[0]: row[-1] for row in self.rows('xlsx', report_type='inventory')}
+        self.assertEqual(stock[str(self.tank.id)], "Not reliable: the closing reading is above the tank's capacity.")
+        self.assertIn("Not reliable: the closing reading is above the tank's capacity.", self.rows('pdf', report_type='inventory'))
+        self.capacity(None)
+        self.assertIn('No capacity was recorded for this date, so an impossible reading cannot be caught.', {row[-1] for row in self.rows('xlsx', report_type='inventory')})
+
+    def test_audit_result_carries_the_note(self):
+        from daily_ops.api.financial_resolution import resolution_detail
+        saved = FinancialCalculation.objects.get(current=True)
+        row = FinancialAmbiguityResolution(station=self.station, revision=saved.financial_revision, previous_calculation=saved, request_key=uuid4(), decisions=[])
+        self.assertEqual(resolution_detail(row)['financial_impact']['before']['note'], 'Not reliable: pump figures rest on an impossible meter reading.')

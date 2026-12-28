@@ -10,8 +10,31 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
-from .period_reports import PeriodReportView
+from .period_reports import PeriodReportView, impossible_note
 from .foundation import station_for
+
+
+METER_SERIES={'reported_pump_volume','platform_chargeable_volume','platform_pump_revenue','platform_pump_gross_profit','platform_pump_net_profit','raw_pump_minus_stock'}
+
+
+def metric_note(value):
+    notes=[impossible_note(value['reading_impossible_dates'])] if value.get('reading_impossible_dates') else []
+    if not value['complete']: notes.append(f"Incomplete: {value['known_days']} of {value['expected_days']} days known.")
+    return ' '.join(notes)
+
+
+def inventory_note(tank):
+    if tank['closing_stock'] is None: return 'No tank reading is recorded.'
+    if tank['capacity_exceeded']: return "Not reliable: the closing reading is above the tank's capacity."
+    return '' if tank['historical_capacity_known'] else 'No capacity was recorded for this date, so an impossible reading cannot be caught.'
+
+
+def alert_note(details):
+    notes=[]
+    if details.get('reading_impossible'): notes.append('Not reliable: the figure rests on an impossible meter reading.')
+    if details.get('above_capacity'): notes.append("A reading or delivery is above the tank's capacity.")
+    if details.get('at_least'): notes.append('This is the least shortage, not an exact figure.')
+    return ' '.join(notes)
 
 
 def xml_text(value):
@@ -80,23 +103,28 @@ class PeriodReportExportView(APIView):
         if report_type=='period':
             report=PeriodReportView().get(request).data
             if report['count']>50: raise serializers.ValidationError({'group':'Narrow the date range or select a larger grouping; exports allow at most 50 periods.'})
+            if any(period['notes'] for period in report['results']):
+                rows.append(['Read the notes: some totals in this report are incomplete or not reliable.'])
             rows += [['Range',report['start'],report['end'],'Group',report['group'],'Product',report['product'] or 'All',
                       'Product profit excludes shared expenses',str(report['product_profit_before_shared_expenses'])],
-                     ['Period','Metric','Complete','Total','Known subtotal','Known days','Expected days']]
+                     ['Period','Metric','Complete','Total','Known subtotal','Known days','Expected days','Note']]
             for period in report['results']:
+                rows.extend([period['period'],'Note',note] for note in period['notes'])
                 for name,value in period['metrics'].items():
                     rows.append([period['period'],name,str(value['complete']),value['total'] if value['total'] is not None else 'unavailable',
-                                 value['known_subtotal'] if value['known_subtotal'] is not None else 'unavailable',value['known_days'],value['expected_days']])
+                                 value['known_subtotal'] if value['known_subtotal'] is not None else 'unavailable',value['known_days'],value['expected_days'],metric_note(value)])
             if any(period.get('source_coverage') for period in report['results']):
                 rows.append(['Period', 'Metric', 'Source', 'Basis', 'Known subtotal',
-                             'Available days', 'Expected days', 'Completeness', 'Comparability'])
+                             'Available days', 'Expected days', 'Completeness', 'Comparability', 'Note'])
             for period in report['results']:
                 for name, coverage in period.get('source_coverage', {}).items():
                     for series in coverage['series']:
                         rows.append([period['period'], name, series['source'], series['basis'],
                                      series['known_subtotal'], series['available'], coverage['expected'],
                                      'Complete' if coverage['complete'] else 'Partial',
-                                     'Comparable' if coverage['comparable'] else 'Separate bases'])
+                                     'Comparable' if coverage['comparable'] else 'Separate bases',
+                                     impossible_note(period['reading_impossible_dates']) if period['reading_impossible_dates']
+                                     and series['source'] == 'ordinary' and name in METER_SERIES else ''])
         elif report_type=='inventory':
             from .physical import InventoryView
             if request.query_params.get('start') or request.query_params.get('end'):
@@ -104,21 +132,21 @@ class PeriodReportExportView(APIView):
             product=request.query_params.get('product')
             if product and product not in ('PMS','AGO'): raise serializers.ValidationError({'product':'Use PMS or AGO.'})
             result=InventoryView().get(request).data
-            rows += [['Inventory snapshot','Product',product or 'All'], ['Tank','Product','Source date','Closing stock','Capacity','Utilisation','Low stock','Threshold','Fresh']]
+            rows += [['Inventory snapshot','Product',product or 'All'], ['Tank','Product','Source date','Closing stock','Capacity','Utilisation','Low stock','Threshold','Fresh','Note']]
             for tank in result['tanks']:
                 if product and tank['product']!=product: continue
                 rows.append([tank['tank'],tank['product'],tank['trading_date'] or 'unavailable',
-                             *[tank[key] if tank[key] is not None else 'unavailable' for key in ('closing_stock','capacity','capacity_utilisation','low_stock','low_stock_threshold','fresh')]])
+                             *[tank[key] if tank[key] is not None else 'unavailable' for key in ('closing_stock','capacity','capacity_utilisation','low_stock','low_stock_threshold','fresh')],inventory_note(tank)])
         elif report_type=='alerts':
             from .alerts import AlertListView
             report=AlertListView().get(request).data
             if report['count']>50: raise serializers.ValidationError({'detail':'Narrow the alert filters; exports allow at most 50 alerts.'})
             filters={key:request.query_params[key] for key in ('start','end','active','kind','product','review_status') if key in request.query_params}
             rows += [['Alert filters',json.dumps(filters,cls=DjangoJSONEncoder,sort_keys=True)],
-                     ['Date','Type','Subject','Detected active','Review state','Source details','Review history']]
+                     ['Date','Type','Subject','Detected active','Review state','Source details','Review history','Note']]
             for item in report['results']:
                 rows.append([item['trading_date'],item['kind'],item['subject'],item['active'],item['review_status'],
-                             json.dumps(item['details'],cls=DjangoJSONEncoder,sort_keys=True),json.dumps(item['reviews'],cls=DjangoJSONEncoder,sort_keys=True)])
+                             json.dumps(item['details'],cls=DjangoJSONEncoder,sort_keys=True),json.dumps(item['reviews'],cls=DjangoJSONEncoder,sort_keys=True),alert_note(item['details'])])
         else:
             raise serializers.ValidationError({'report_type':'Use period, inventory or alerts.'})
         if kind=='xlsx':

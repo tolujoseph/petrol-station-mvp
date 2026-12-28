@@ -1036,7 +1036,10 @@ is owner-only. Group is `daily`, `weekly` (ISO week), `monthly`, `yearly` or
 `custom`; `product=PMS|AGO` is optional. Daily/weekly ranges are bounded to 367
 days, other groupings to 1,831 days. Results are paginated 50 periods per page.
 Every metric includes `total`, `known_subtotal`, `known_days`, `expected_days`
-and `complete`; an incomplete total is null. Product net metrics are named
+and `complete`; an incomplete total is null. A metric that uses pump figures from a day
+with an impossible meter reading adds `reading_impossible_dates`. Each period has `notes`,
+plain sentences naming those dates and the days whose records are missing or need review;
+show them beside the totals. Product net metrics are named
 `*_net_before_shared`, and shared banking values are omitted. Stock is exposed
 as dated inventory snapshots, not summed in period totals.
 
@@ -1045,6 +1048,13 @@ and `report_type=period|inventory|alerts`. Period exports use the period query
 parameters and permit at most 50 periods; inventory is a current source-dated
 snapshot and does not accept date filters; alerts use the alert-list filters and
 permit at most 50 results. Reports are operational, not statutory accounts.
+Every row of these exports ends with a `Note`: which totals rest on an impossible meter
+reading and when, how many days an incomplete total covers, a closing reading above the
+tank's capacity or an unknown capacity, and whether an alert's figure is unreliable or only
+the least shortage. Period notes come before the period's totals, and a line at the top says
+when there are any. In the business audit, a resolution's `before` or `after` result has a
+`note` when its pump figures rest on an impossible reading. The submitted-facts and
+historical exports hold no figures worked out from these readings.
 `GET /api/station/exports/business-audit/?start=YYYY-MM-DD&end=YYYY-MM-DD`
 returns paginated historical submitted facts and business audit records. Optional
 `kind` is `stage`, `deposit`, `ambiguity`, `financial_review`, `month` or

@@ -26,6 +26,27 @@ BANK = ('allocated_deposits','outstanding','excess','discrepancy')
 SALES = ('gross_cash_sales','pos_sales','sales_transfer','credit_sales')
 
 
+# Totals worked out from nozzle meters, so an impossible meter reading reaches them.
+METER_BASED = {'financial.'+key for key in FINANCIAL if key.startswith('pump_')} | {
+    'physical.pump_movement','physical.chargeable_pump_volume','physical.raw_shortages','physical.raw_excesses','physical.adjusted_shortages','physical.adjusted_excesses'}
+
+
+def impossible_note(dates):
+    if len(dates) > 5: return f'Not reliable: rests on impossible meter readings on {len(dates)} dates, listed in the note for this period.'
+    return f"Not reliable: rests on an impossible meter reading on {', '.join(dates)}."
+
+
+def period_notes(bucket):
+    """Plain sentences that must travel with a period's totals."""
+    notes=[]
+    if dates:=bucket['reading_impossible_dates']:
+        notes.append(f"Impossible meter reading on {', '.join(dates)}. Totals that use pump figures for these dates are marked not reliable.")
+    if dates:=bucket['missing_stage_dates']:
+        more=f' and {len(dates)-31} more' if len(dates)>31 else ''
+        notes.append(f"Records are missing or need review for {len(dates)} of {bucket['days']} days: {', '.join(dates[:31])}{more}. Totals marked incomplete leave days out.")
+    return notes
+
+
 def number(value):
     try:
         result=Decimal(str(value)) if value is not None else None
@@ -124,7 +145,7 @@ class PeriodReportView(APIView):
         groups={}
         for day in inclusive_dates(start, end):
             key=period_key(day,group)
-            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[], 'reading_impossible_dates':[], 'projection':[]})
+            bucket=groups.setdefault(key,{'start':day,'end':day,'days':0,'metrics':{name:[] for name in names},'missing_stage_dates':[], 'reading_impossible_dates':[], 'doubted':{}, 'projection':[]})
             bucket['end']=day; bucket['days']+=1
             op,fin=revisions.get((day,'operational')),revisions.get((day,'financial'))
             op_ok=bool(op and not op.needs_equipment_review and not op.needs_legacy_review)
@@ -138,14 +159,17 @@ class PeriodReportView(APIView):
                     or f.physical_calculation_id!=(p.id if p else None)): f=None
             bucket['projection'].append(project_day(history.get(day, {}), p, f, product, legacy.get(day)))
             p_data=next((item for item in p.payload.get('products',[]) if item.get('product')==product),{}) if p and product else (p.payload.get('station_totals',{}) if p else {})
-            if p and any(item.get('reading_impossible') for item in p.payload.get('products',[]) if not product or item.get('product')==product):
-                bucket['reading_impossible_dates'].append(day.isoformat())
+            doubted=bool(p and any(item.get('reading_impossible') for item in p.payload.get('products',[]) if not product or item.get('product')==product))
+            if doubted: bucket['reading_impossible_dates'].append(day.isoformat())
             f_data=product_financial(f.payload,product) if f and product else (f.payload.get('station',{}) if f else {})
             for name in FINANCIAL: bucket['metrics']['financial.'+name].append(number(f_data.get(name)))
             if p and not raw_basis_applies(p.payload):
                 # Never add figures worked out on different bases.
                 p_data={**p_data,'raw_shortages':None,'raw_excesses':None}
             for name in PHYSICAL: bucket['metrics']['physical.'+name].append(number(p_data.get(name)))
+            if doubted:
+                for name in METER_BASED:
+                    if bucket['metrics'][name][-1] is not None: bucket['doubted'].setdefault(name,[]).append(day.isoformat())
             methods=sales_methods(f.payload,product) if f and fin_ok else {}
             for name in SALES: bucket['metrics']['sales.'+name].append(methods.get(name))
             if not product:
@@ -161,13 +185,15 @@ class PeriodReportView(APIView):
                 for name in BANK: bucket['metrics']['banking.'+name].append(number(bank.get(name)))
         output=[]
         for key,bucket in groups.items():
-            metrics={name:summary(values) for name,values in bucket['metrics'].items()}
+            metrics={name:{**summary(values),**({'reading_impossible_dates':bucket['doubted'][name]} if name in bucket['doubted'] else {})}
+                     for name,values in bucket['metrics'].items()}
             if product:
                 for method in ('expected','pump'):
                     metrics[f'financial.{method}_net_before_shared']=metrics.pop(f'financial.{method}_net_profit')
             output.append({'period':key,'start':bucket['start'],'end':bucket['end'],'days':bucket['days'],
                            'missing_stage_dates':bucket['missing_stage_dates'],
                            'reading_impossible_dates':bucket['reading_impossible_dates'],
+                           'notes':period_notes(bucket),
                            'metrics':metrics,
                            **({'source_coverage': project_period(bucket['projection'], bucket['days'] * (1 if product else 2), bucket['days']),
                                **({'daily_sources': bucket['projection'][0]} if group == 'daily' else {})} if any(bucket['projection']) else {})})
