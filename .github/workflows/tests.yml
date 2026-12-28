@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgresql]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: omesh
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: omesh
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DJANGO_DEBUG: 'True'
+      DJANGO_DB_ENGINE: ${{ matrix.database }}
+      DJANGO_DB_NAME: omesh
+      DJANGO_DB_USER: omesh
+      DJANGO_DB_PASSWORD: ci-only
+      DJANGO_DB_HOST: localhost
+      DJANGO_DB_PORT: '5432'
+      DJANGO_DB_SSLMODE: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: uv run --locked python manage.py check
+      - run: uv run --locked python manage.py makemigrations --check --dry-run
+      - run: uv run --locked python manage.py test daily_ops
