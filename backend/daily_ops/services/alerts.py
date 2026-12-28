@@ -51,7 +51,7 @@ def detected_conditions(station, day):
             evaluated.add('raw_physical')
         for tank in tanks:
             subject=tank.get('tank')
-            if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),tolerance=tank.get('physical_tolerance'))
+            if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
             if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
             if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])): add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'))
             if tank.get('low_stock') is True: add('low_inventory',subject,result_id=physical.id,tank=subject,product=tank.get('product'),closing=tank.get('closing'),threshold=tank.get('low_stock_threshold'))

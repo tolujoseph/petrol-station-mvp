@@ -404,6 +404,16 @@ still identify stage financial calculations as unavailable until Milestone 4.
   Nozzle entries name their source reading, opening provenance and mapping;
   tank groups name their reading, pump, delivery and movement IDs and the
   effective settings ID. The original submission API exposes evidence.
+  `raw_difference` is `chargeable_pump_volume - sales_related_tank_volume`:
+  negative is a shortage, positive an excess. Own use and returns drawn through a
+  nozzle come off the pump side; all recorded own use comes off the tank side.
+  `pump_movement` and `tank_movement` stay as the recorded movements. It is null
+  when either side cannot be established, but not when only the calibration
+  setting is missing. `raw_difference_basis` is `chargeable_minus_sales_related`.
+  A result without that key compared `pump_movement` with `tank_movement`; its raw
+  figures differ on tanks with own use or returns. Those days show
+  `calculation_outdated` in `attention`, their raw totals are left out of period
+  reports, and operators replace them as described in DEPLOYMENT.md.
   `observed_calibration_rate` is `(chargeable pump / sales-related tank) - 1`;
   a zero denominator yields null and `percentage_reason`. Tolerances are
   inclusive, rates are fractions, and decimal results are not rounded before
@@ -774,13 +784,18 @@ Each day has `attention`, an ordered list (high, medium, low severity) of
 `stage`, `revision`, `answer`, `category`, `level`, `net` and `alert_id`. Amounts
 are positive decimal strings; the code gives the direction. Codes are
 `overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
-`calculation_pending`, `calculation_partial`, `incomplete_answer`,
+`calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`,
 `fuel_shortage`, `fuel_excess`, `delivery_shortage`, `delivery_excess`,
 `delivery_date`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
-`cash_shortfall`, `cash_excess`, `price_change`, `correction_waiting` and
+`cash_shortfall`, `cash_excess`, `price_change`, `price_set_by_manager`, `correction_waiting` and
 `records_incomplete`. Messages come from saved results. A sales finding with
 `level: "station"` and `net: true` is not a result for any one fuel. The list is never
-empty for a day whose records or results are incomplete. Comparisons with the
+empty for a day whose records or results are incomplete. `price_set_by_manager` is
+information only (low severity, no alert): a manager set or changed the selling
+price effective on that day before its first financial submission. It adds
+`old_price` (absent when there was none), `new_price`, `changed_by` and `changed_at`.
+There is one entry per change; saving the same amount is not listed, and later
+changes appear only as `price_change`. Comparisons with the
 tank-based sales estimate and calibration are not repeated here; they remain in
 the results and alerts.
 

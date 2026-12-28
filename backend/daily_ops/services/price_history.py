@@ -32,6 +32,51 @@ def legacy_recorded_at(row):
     return created['selling']
 
 
+def in_force(prices, legacy, at):
+    """One product's selling price as it stood at `at`; same precedence as calculations.resolve_price."""
+    price = max((row for row in prices if row.created_at <= at),
+                key=lambda row: (row.effective_from, row.id), default=None)
+    setting = max((row for row, recorded in legacy if recorded is None or recorded <= at),
+                  key=lambda row: row.effective_from, default=None)
+    if price and (not setting or price.effective_from >= setting.effective_from):
+        return price.amount
+    return setting.selling_price if setting and setting.selling_price >= 0 else None
+
+
+def person(user):
+    return (user.get_full_name() or user.username) if user else None
+
+
+def manager_price_changes(station, start, end):
+    """Selling prices managers set or changed for a day before its financial submission.
+
+    Later changes are left to `price_changes`. Saving the same amount changes nothing
+    and is not listed.
+    """
+    rows = list(ProductPrice.objects.filter(station=station, kind='selling', effective_from__lte=end)
+                .select_related('created_by').order_by('created_at', 'id'))
+    found, submitted = {}, {}
+    mine = [row for row in rows if row.effective_from >= start and row.created_by and row.created_by.role == 'manager']
+    if not mine:
+        return found
+    for day, moment in (StageRevision.objects.filter(day__station=station, day__trading_date__range=(start, end), stage='financial', status='submitted')
+                        .order_by(Coalesce('published_at', 'submitted_at'), 'id').values_list('day__trading_date', 'submitted_at')):
+        submitted.setdefault(day, moment)
+    settings = [(row, legacy_recorded_at(row)) for row in ProductSettings.objects.filter(station=station, effective_from__lte=end)]
+    for row in mine:
+        day, moment = row.effective_from, submitted.get(row.effective_from)
+        if moment and row.created_at > moment:
+            continue
+        prices = [item for item in rows if item.product_type == row.product_type and item.effective_from <= day]
+        legacy = [(item, at) for item, at in settings if item.product_type == row.product_type and item.effective_from <= day]
+        earlier = [item for item in prices if (item.created_at, item.id) < (row.created_at, row.id)]
+        old, new = in_force(earlier, legacy, row.created_at), in_force([*earlier, row], legacy, row.created_at)
+        if old != new:
+            found.setdefault(day, []).append({'product': row.product_type, 'old_price': old, 'new_price': new, 'changed_by': row.created_by_id,
+                                              'changed_by_name': person(row.created_by), 'changed_at': row.created_at, 'submitted': bool(moment)})
+    return found
+
+
 def price_changes(station, day):
     """One entry per product whose applicable selling price changed after submission."""
     submission = first_financial_submission(station, day)
@@ -46,27 +91,17 @@ def price_changes(station, day):
         legacy = [(row, legacy_recorded_at(row)) for row in
                   ProductSettings.objects.filter(station=station, product_type=product, effective_from__lte=day)]
 
-        def in_force(at):
-            # Same precedence as calculations.resolve_price, as it stood at `at`.
-            price = max((row for row in prices if row.created_at <= at),
-                        key=lambda row: (row.effective_from, row.id), default=None)
-            setting = max((row for row, recorded in legacy if recorded is None or recorded <= at),
-                          key=lambda row: row.effective_from, default=None)
-            if price and (not setting or price.effective_from >= setting.effective_from):
-                return price.amount
-            return setting.selling_price if setting and setting.selling_price >= 0 else None
-
-        original = previous = in_force(moment)
+        original = previous = in_force(prices, legacy, moment)
         events = []
         for row in prices:
             if row.created_at <= moment:
                 continue
-            amount = in_force(row.created_at)
+            amount = in_force(prices, legacy, row.created_at)
             if amount == previous:
                 continue
             events.append({'price_id': row.id, 'old_price': previous, 'new_price': amount,
                            'changed_by': row.created_by_id,
-                           'changed_by_name': (row.created_by.get_full_name() or row.created_by.username) if row.created_by else None,
+                           'changed_by_name': person(row.created_by),
                            'changed_at': row.created_at.isoformat(), 'reason': row.reason})
             previous = amount
         if events:

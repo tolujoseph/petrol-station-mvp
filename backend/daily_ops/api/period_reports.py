@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db.models import Sum
 from ..models import BankAllocation, FinancialCalculation, PhysicalCalculation
+from ..services.physical import raw_basis_applies
 from ..services.stages import official_revisions
 from .business_dates import inclusive_dates
 from .foundation import query_date, station_for
@@ -139,6 +140,9 @@ class PeriodReportView(APIView):
             p_data=next((item for item in p.payload.get('products',[]) if item.get('product')==product),{}) if p and product else (p.payload.get('station_totals',{}) if p else {})
             f_data=product_financial(f.payload,product) if f and product else (f.payload.get('station',{}) if f else {})
             for name in FINANCIAL: bucket['metrics']['financial.'+name].append(number(f_data.get(name)))
+            if p and not raw_basis_applies(p.payload):
+                # Never add figures worked out on different bases.
+                p_data={**p_data,'raw_shortages':None,'raw_excesses':None}
             for name in PHYSICAL: bucket['metrics']['physical.'+name].append(number(p_data.get(name)))
             methods=sales_methods(f.payload,product) if f and fin_ok else {}
             for name in SALES: bucket['metrics']['sales.'+name].append(methods.get(name))

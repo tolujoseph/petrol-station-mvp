@@ -56,6 +56,21 @@ The production configuration, services, credentials and network behavior need
 verification in the release environment. Local verification status is in
 [RELEASE_READINESS.md](RELEASE_READINESS.md).
 
+### Raw fuel differences stored before the basis change
+
+Raw difference is now chargeable pump volume minus sales-related tank volume.
+Results saved earlier compared raw pump and tank movement, and lack
+`raw_difference_basis`. Deployment does not alter them. For each station, preview:
+
+    python manage.py retry_calculations --station ID --owner OWNER_ID --outdated
+
+Each line shows the stored and new difference per tank; nothing is written. Repeat
+with `--apply` to replace them, using `--limit` (default 31 days) to work in batches.
+Each day is replaced in its own transaction. Earlier physical and financial results
+stay in history. If a day fails, its earlier result stays current and the command
+exits with an error. Days in a closed month are listed and left alone. Repeating
+the command changes nothing already replaced.
+
 ## Existing Omesh Cloud Run service
 
 The existing service uses the Secret Manager `petrol-station-database-url` Neon

@@ -7,7 +7,10 @@ from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from django.db.models import F
 from ..models import BankDeposit, FinancialCorrectionReview, OperationalAlert, RecalculationObligation, StageRevision, Tank
+from .physical import raw_basis_applies
+from .price_history import manager_price_changes
 from .recalculation_obligations import explain
+from .stage_deadlines import LAGOS
 
 FUELS = {'PMS': 'petrol (PMS)', 'AGO': 'diesel (AGO)'}
 RECORDS = {'operational': 'pump and tank record', 'financial': 'sales and cash record'}
@@ -31,7 +34,8 @@ def load_context(station, start, end):
     """Everything the summary needs for a page of days, in a fixed number of queries."""
     context = {'tanks': dict(Tank.objects.filter(station=station).values_list('id', 'label')),
                'alerts': defaultdict(dict), 'obligations': {}, 'reviews': defaultdict(list),
-               'proposals': defaultdict(list), 'deposits': defaultdict(list)}
+               'proposals': defaultdict(list), 'deposits': defaultdict(list),
+               'manager_prices': manager_price_changes(station, start, end)}
     dates = (start, end)
     for alert in OperationalAlert.objects.filter(station=station, trading_date__range=dates):
         context['alerts'][alert.trading_date][(alert.kind, alert.subject)] = alert
@@ -137,6 +141,10 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
     unsettled = any(stages[stage]['state'] != 'submitted' for stage in RECORDS) or not physical or not financial
     if not items and (unsettled or physical.status != 'available' or financial.status != 'available'):
         add('records_incomplete', 'medium', 'The records or results for this day are not complete.')
+    # Added last: a permitted price change does not explain an incomplete day.
+    for change in context['manager_prices'].get(day, []):
+        if not product or change['product'] == product:
+            manager_price(add, change)
     return sorted(items, key=lambda item: SEVERITIES.index(item['severity']))
 
 
@@ -144,16 +152,18 @@ def fuel_findings(add, payload, tanks, product):
     for tank in payload.get('tank_groups', []):
         if product and tank.get('product') != product: continue
         difference = tank.get('raw_difference')
+        if not raw_basis_applies(payload, tank):
+            label = tanks.get(tank['tank'], f"Tank {tank['tank']}")
+            stored = 'no figure' if difference is None else f"{litres(difference)} {'short' if Decimal(difference) < 0 else 'over'}"
+            add('calculation_outdated', 'high' if tank.get('raw_within_tolerance') is False else 'medium',
+                f'{label}: the saved fuel difference ({stored}) was worked out before recorded own use and returns were taken out. It needs recalculating.',
+                ('raw_physical', str(tank['tank'])), product=tank.get('product'), tank=tank['tank'])
+            continue
         if tank.get('raw_within_tolerance') is not False or difference is None: continue
         value, label = Decimal(difference), tanks.get(tank['tank'], f"Tank {tank['tank']}")
         short = value < 0
-        message = (f'{label}: {litres(value)} left the tank without passing through the pumps.' if short
-                   else f'{label}: the pumps recorded {litres(value)} more than left the tank.')
-        sold, metered = tank.get('sales_related_tank_volume'), tank.get('chargeable_pump_volume')
-        if sold is not None and metered is not None and Decimal(metered) - Decimal(sold) != value:
-            rest = Decimal(metered) - Decimal(sold)
-            message += (f' After the recorded own use and returns, {litres(rest)} is unexplained.' if rest
-                        else ' The recorded own use and returns explain all of it.')
+        message = (f'{label}: {litres(value)} left the tank and is not explained by pump sales or recorded own use.' if short
+                   else f'{label}: the pumps recorded {litres(value)} more for sale than left the tank for sale.')
         add('fuel_shortage' if short else 'fuel_excess', 'high' if short else 'medium', message, ('raw_physical', str(tank['tank'])),
             litres=str(abs(value)), product=tank.get('product'), tank=tank['tank'])
     products = {tank.get('tank'): tank.get('product') for tank in payload.get('tank_groups', [])}
@@ -207,6 +217,16 @@ def money_findings(add, payload, product):
         add('cash_shortfall' if short else 'cash_excess', 'high' if short else 'medium',
             f"Counted cash is {naira(value)} {'less' if short else 'more'} than expected ({naira(cash['actual_remaining_cash'])} counted, "
             f"{'-' if Decimal(expected) < 0 else ''}{naira(expected)} expected).{note}", ('cash', ''), amount=str(abs(value)))
+
+
+def manager_price(add, change):
+    name, old = FUELS.get(change['product'], change['product']), change['old_price']
+    when = change['changed_at'].astimezone(LAGOS)
+    changed = f"changed from {naira(old)} to {naira(change['new_price'])}" if old is not None else f"set to {naira(change['new_price'])}"
+    before = ' before the sales record was submitted' if change['submitted'] else ''
+    add('price_set_by_manager', 'low', f"The {name} selling price for this day was {changed} by {change['changed_by_name']} on "
+        f"{when.day} {when:%B %Y at %H:%M}{before}.", product=change['product'], old_price=str(old) if old is not None else None,
+        new_price=str(change['new_price']), changed_by=change['changed_by'], changed_at=when.isoformat())
 
 
 def price_findings(add, alerts, financial, product):

@@ -1,10 +1,17 @@
 """Published figures against numbers worked out by hand, never through the services."""
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
+from io import StringIO
+from unittest.mock import patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+from django.core.management import CommandError, call_command
+from django.db import transaction
 from django.test import TestCase
-from daily_ops.models import FinancialCalculation, ProductPrice, ProductSettings, Station
+from django.utils import timezone
+from daily_ops.models import (AccountingMonthEvent, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
+                              ProductSettings, RecalculationObligation, Station)
 from daily_ops.services.alerts import refresh_day
 from daily_ops.tests.petrol_station import DAY, PetrolStation
 
@@ -26,7 +33,7 @@ class KnownStationTests(FigureCase):
         money = self.money()
         self.assertEqual(money['processing']['financial']['status'], 'available')
         tank = self.physical()['tank_groups'][0]
-        for key, expected in (('tank_movement', '5000'), ('pump_movement', '4800'), ('raw_difference', '-200'),
+        for key, expected in (('tank_movement', '5000'), ('pump_movement', '4800'), ('raw_difference', '-150'),
                               ('non_sales_consumed', '50'), ('sales_related_tank_volume', '4950'),
                               ('calibration_volume', '210.375'), ('expected_sales_volume', '5160.375'),
                               ('adjusted_shortage', '360.375')):
@@ -106,7 +113,8 @@ class KnownStationTests(FigureCase):
                          sorted((item['severity'] for item in attention), key=['high', 'medium', 'low'].index))
         found = {item['code']: item for item in attention}
         self.assertEqual(set(found), {'fuel_shortage', 'delivery_shortage', 'sales_shortfall', 'cash_shortfall'})
-        self.money_is(found['fuel_shortage']['litres'], '200')
+        self.money_is(found['fuel_shortage']['litres'], '150')
+        self.assertEqual(found['fuel_shortage']['message'], 'T: 150 L left the tank and is not explained by pump sales or recorded own use.')
         self.assertEqual(found['fuel_shortage']['tank'], self.tank.id)
         self.money_is(found['delivery_shortage']['litres'], '50')
         self.money_is(found['sales_shortfall']['amount'], '40000')
@@ -220,7 +228,7 @@ class LegacyPriceTests(FigureCase):
 
 class SeparateFuelTests(FigureCase):
     def test_shortage_in_one_fuel_is_never_hidden_by_excess_in_another(self):
-        from daily_ops.models import EquipmentSnapshot, Nozzle, ProductPrice, ProductReconciliationSettings, Pump, PumpTankMapping, Tank, VerifiedOpening
+        from daily_ops.models import EquipmentSnapshot, Nozzle, Pump, PumpTankMapping, Tank, VerifiedOpening
         tank = Tank.objects.create(station=self.station, label='Diesel', product_type='AGO')
         pump = Pump.objects.create(station=self.station, label='D', product_type='AGO')
         nozzle = Nozzle.objects.create(pump=pump, label='D1')
@@ -341,6 +349,169 @@ class SpecificationExampleTests(FigureCase):
         result = self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/').data
         self.assertIsNone(result['cash']['actual_remaining_cash']); self.assertIsNone(result['cash']['cash_discrepancy'])
         self.assertEqual([row['category'] for row in result['incomplete']], ['actual_remaining_cash'])
+
+
+class RawDifferenceTests(FigureCase):
+    def tank_day(self, closing, first, moves=(), openings=('6000', '0')):
+        self.openings(tank=openings[0], first=openings[1], second='0')
+        self.pumps_and_tank(tank=closing, first=first, second='0', confirmed_none=['deliveries'],
+                            movements=[{'tank': self.tank.id, 'kind': kind, 'quantity': quantity, 'through_nozzle': metered} for kind, quantity, metered in moves])
+        return self.physical()
+
+    def test_each_movement_leaves_each_side_once(self):
+        # closing from 6,000; pump; movements; chargeable; sales-related; difference
+        cases = {
+            'generator through a nozzle': ('1000', '5000', [('generator', '50', True)], '4950', '4950', '0'),
+            'returned through a nozzle': ('5100', '1000', [('return', '100', True)], '900', '900', '0'),
+            'nothing recorded': ('5897', '100', [], '100', '103', '-3'),
+            'straight from the tank': ('1000', '4800', [('generator', '50', False)], '4800', '4950', '-150'),
+            'both ways and a return': ('5000', '1050', [('vehicle', '30', True), ('generator', '20', False), ('return', '60', True)], '960', '950', '10'),
+        }
+        for name, (closing, pump, moves, chargeable, sales, difference) in cases.items():
+            with self.subTest(name), transaction.atomic():
+                result = self.tank_day(closing, pump, moves)
+                tank = result['tank_groups'][0]
+                self.assertEqual(result['raw_difference_basis'], 'chargeable_minus_sales_related')
+                self.money_is(tank['chargeable_pump_volume'], chargeable); self.money_is(tank['sales_related_tank_volume'], sales)
+                self.money_is(tank['raw_difference'], difference)
+                self.money_is(tank['pump_movement'], pump); self.money_is(tank['tank_movement'], str(6000 - int(closing)))
+                transaction.set_rollback(True)
+
+    def test_missing_calibration_setting_does_not_hide_the_raw_difference(self):
+        ProductReconciliationSettings.objects.all().delete()
+        result = self.tank_day('1000', '4800', [('generator', '50', False)])
+        tank = result['tank_groups'][0]
+        self.assertEqual(result['status'], 'incomplete'); self.assertIsNone(tank['adjusted_shortage'])
+        self.money_is(tank['raw_difference'], '-150'); self.assertIs(tank['raw_within_tolerance'], False)
+        self.money_is(result['station_totals']['raw_shortages'], '150')
+        self.assertIn(('raw_physical', str(self.tank.id)), self.alerts())
+
+    def test_unavailable_when_a_side_cannot_be_established(self):
+        for name, closing, pump, moves in (('return not tied to a pump', '5100', '1000', [('return', '100', False)]),
+                                           ('return above the meter', '5000', '50', [('return', '100', True)]),
+                                           ('own use above depletion', '5950', '100', [('generator', '80', False)])):
+            with self.subTest(name), transaction.atomic():
+                tank = self.tank_day(closing, pump, moves)['tank_groups'][0]
+                self.assertIsNone(tank['raw_difference']); self.assertIsNone(tank['raw_within_tolerance'])
+                transaction.set_rollback(True)
+
+
+class EarlierBasisTests(FigureCase):
+    def setUp(self):
+        super().setUp()
+        self.openings(); self.pumps_and_tank(); self.money()
+        self.pumps_and_tank('2026-02-02', '24850', '3700', '2700')
+        # As stored before the correction: 4,800 pumped - 5,000 out of the tank = -200.
+        for row in PhysicalCalculation.objects.all():
+            payload = row.payload; del payload['raw_difference_basis']
+            if row.trading_date.isoformat() == DAY:
+                payload['tank_groups'][0]['raw_difference'] = '-200.00'
+                payload['products'][0]['raw_shortages'] = payload['station_totals']['raw_shortages'] = '200.00'
+            PhysicalCalculation.objects.filter(pk=row.pk).update(payload=payload)
+
+    def command(self, *flags):
+        out = StringIO()
+        call_command('retry_calculations', *flags, station=self.station.id, owner=self.owner.id, stdout=out)
+        return out.getvalue()
+
+    def state(self):
+        return (list(PhysicalCalculation.objects.order_by('id').values_list('id', 'current', 'payload')),
+                list(FinancialCalculation.objects.order_by('id').values_list('id', 'current')))
+
+    def test_earlier_figures_are_marked_and_kept_out_of_totals(self):
+        items = {item['code']: item for item in self.attention()}
+        self.assertNotIn('fuel_shortage', items)
+        self.assertIn('200 L short', items['calculation_outdated']['message'])
+        # The second day has no own use, so its stored figure is the same on either basis.
+        self.assertNotIn('calculation_outdated', self.codes('2026-02-02'))
+        self.as_owner()
+        report = self.api.get('/api/station/reports/periods/', {'start': DAY, 'end': DAY}).data['results'][0]['metrics']
+        self.assertIsNone(report['physical.raw_shortages']['known_subtotal'])
+        self.money_is(report['physical.tank_movement']['total'], '5000')
+
+    def test_preview_writes_nothing_then_apply_replaces_once_and_keeps_history(self):
+        before, old, money = self.state(), PhysicalCalculation.objects.get(trading_date=DAY), self.result()
+        preview = self.command('--outdated')
+        self.assertIn(f'{DAY}: would replace; tank {self.tank.id}: -200.00 -> -150.00', preview)
+        self.assertIn('Would replace 2 day(s)', preview)
+        self.assertEqual(self.state(), before)
+        self.assertIn('Replaced 2 day(s); 0 open and 0 closed', self.command('--outdated', '--apply'))
+        self.money_is(self.physical()['tank_groups'][0]['raw_difference'], '-150')
+        old.refresh_from_db()
+        self.assertFalse(old.current); self.assertEqual(old.payload['tank_groups'][0]['raw_difference'], '-200.00')
+        self.assertNotIn('raw_difference_basis', old.payload)
+        self.assertEqual(self.result()['products'], money['products']); self.assertEqual(self.result()['cash'], money['cash'])
+        self.assertEqual(PhysicalCalculation.objects.filter(current=True).count(), 2)
+        self.assertFalse(RecalculationObligation.objects.filter(status__in=('pending', 'failed')).exists())
+        after = self.state()
+        self.assertIn('Replaced 0 day(s)', self.command('--outdated', '--apply'))
+        self.assertEqual(self.state(), after)
+
+    def test_limit_leaves_later_days_current_and_a_later_run_finishes(self):
+        self.assertIn('Replaced 1 day(s); 1 open', self.command('--outdated', '--apply', '--limit=1'))
+        self.assertEqual(PhysicalCalculation.objects.filter(current=True).count(), 2)
+        self.assertEqual(FinancialCalculation.objects.filter(current=True).count(), 2)
+        self.assertIn('Replaced 1 day(s); 0 open', self.command('--outdated', '--apply'))
+
+    def test_failure_and_closed_month_keep_the_earlier_result(self):
+        before = self.state()
+        with patch('daily_ops.services.processing.financial_day', side_effect=RuntimeError('broken')), \
+                self.assertLogs('daily_ops.management.commands.retry_calculations', 'ERROR'), self.assertRaisesMessage(CommandError, DAY):
+            self.command('--outdated', '--apply')
+        self.assertEqual(self.state(), before)
+        AccountingMonthEvent.objects.create(station=self.station, month=DAY, action='close', actor=self.owner, reason='x', request_key=uuid4(), fingerprint='x', conditions={})
+        self.assertIn(f'{DAY}: not changed; the accounting month is closed.', self.command('--outdated', '--apply'))
+        self.assertEqual(self.state(), before)
+        with self.assertRaises(CommandError):
+            self.command('--apply')
+
+
+class ManagerPriceTests(FigureCase):
+    def price(self, amount, user=None, day=DAY):
+        previous = ProductPrice.objects.filter(kind='selling', effective_from=day, is_current=True).first()
+        ProductPrice.objects.filter(pk=previous.pk if previous else None).update(is_current=False)
+        return ProductPrice.objects.create(station=self.station, product_type='PMS', kind='selling', amount=amount, effective_from=day,
+                                           created_by=user or self.manager, supersedes=previous)
+
+    def entries(self, day=DAY, **params):
+        return [item for item in self.attention(day, **params) if item['code'] == 'price_set_by_manager']
+
+    def test_price_lowered_just_before_submission_is_told_to_the_owner(self):
+        self.openings(); self.pumps_and_tank()
+        row = self.price('880'); self.money()
+        item, = self.entries()
+        self.money_is(item['old_price'], '900'); self.money_is(item['new_price'], '880')
+        self.assertEqual((item['severity'], item['product'], item['changed_by']), ('low', 'PMS', self.manager.id))
+        self.assertEqual(datetime.fromisoformat(item['changed_at']), row.created_at)
+        self.assertIn('changed from ₦900 to ₦880 by manager on ', item['message'])
+        self.assertIn('before the sales record was submitted', item['message'])
+        self.assertNotIn('alert_id', item)
+        self.assertNotIn('price_change', self.codes()); self.assertNotIn(('price_change', 'PMS'), self.alerts())
+        self.assertEqual(self.entries(product='AGO'), []); self.assertEqual(self.entries('2026-02-02'), [])
+
+    def test_a_change_is_reported_once_as_one_kind_or_the_other(self):
+        self.openings(); self.pumps_and_tank()
+        self.price('890'); self.money(); self.change_price('880', effective=DAY)
+        item, = self.entries()
+        self.money_is(item['new_price'], '890')
+        self.assertEqual(self.codes().count('price_change'), 1)
+        change, = self.result()['price_changes_after_submission']
+        self.money_is(change['old_price'], '890')
+
+    def test_every_change_is_listed_but_not_owner_or_unchanged_prices(self):
+        self.price('900'); self.assertEqual(self.entries(), [])
+        self.price('950'); self.price('920', self.owner); self.price('900')
+        self.assertEqual([(item['old_price'], item['new_price']) for item in self.entries()], [('900.00', '950.00'), ('920.00', '900.00')])
+        # An information entry never stands in for the records still missing.
+        self.assertIn('overdue_record', self.codes())
+
+    def test_price_set_through_the_manager_route_before_any_record(self):
+        today = timezone.localdate(timezone=ZoneInfo('Africa/Lagos')).isoformat()
+        response = self.api.post('/api/station/prices/', {'product_type': 'PMS', 'kind': 'selling', 'amount': '880', 'effective_from': today}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        item, = self.entries(today)
+        self.money_is(item['old_price'], '900')
+        self.assertNotIn('before the sales record', item['message'])
 
 
 class PilotMonthClosureTests(FigureCase):

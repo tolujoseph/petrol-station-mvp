@@ -11,7 +11,7 @@ from ..stage_models import PROCESSING_FAILED, RESULTS_KEPT_SEPARATELY
 from .access import lock_station_for_actor
 from .financial import calculate_day as financial_day
 from .month_closure import ClosedAccountingMonth, closed_months, require_open
-from .physical import calculate_day as physical_day
+from .physical import RAW_BASIS, calculate, calculate_day as physical_day
 from .recalculation_obligations import explain
 from .stages import official_revisions
 
@@ -77,6 +77,32 @@ def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOL
         after = day
     # Includes anything skipped for a closed month and anything that failed again.
     return results, list(outstanding_dates(station, start=start, after=first))
+
+
+def outdated_results(station):
+    """Current results whose raw difference was stored on an earlier basis, oldest first."""
+    rows = PhysicalCalculation.objects.filter(
+        station=station, current=True, revision__in=official_revisions(station).values('pk')).order_by('trading_date')
+    return [row for row in rows if row.payload.get('raw_difference_basis') != RAW_BASIS]
+
+
+def raw_differences(payload):
+    return {tank['tank']: tank.get('raw_difference') for tank in payload.get('tank_groups', [])}
+
+
+def preview_replacement(row):
+    """Stored and new raw difference per tank; writes nothing."""
+    new = raw_differences(calculate(row.revision))
+    return [(tank, old, new.get(tank)) for tank, old in raw_differences(row.payload).items()]
+
+
+@transaction.atomic
+def replace_outdated(station, day, actor):
+    """Replace one day's results, keeping the earlier versions; any failure keeps them current."""
+    lock_station_for_actor(station, actor, owner_only=True)
+    physical, _ = physical_day(station, day, actor, replace_basis=True)
+    financial, _ = financial_day(station, day, actor)
+    return physical, financial
 
 
 def process_from(station, day, actor):
