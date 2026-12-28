@@ -103,7 +103,7 @@ class CumulativePhysicalTests(TestCase):
                 self.assertTrue(group['low_stock_assessment_reason'])
                 self.assertEqual(Decimal(group['sales_related_tank_volume']), 100)
 
-    def test_threshold_attestations_are_audited_scoped_and_invalidate(self):
+    def test_threshold_attestations_are_audited_scoped_and_keep_every_result(self):
         snapshot = self.rev.equipment_snapshot; snapshot.tank_thresholds = None; snapshot.save()
         prior = self.run_calc()
         endpoint = f'/api/station/equipment/tanks/{self.tank.id}/threshold-attestations/'
@@ -114,20 +114,22 @@ class CumulativePhysicalTests(TestCase):
         self.client.force_authenticate(foreign); self.assertEqual(self.client.post(endpoint, data, format='json').status_code, 404)
         self.client.force_authenticate(self.user); response = self.client.post(endpoint, data, format='json')
         self.assertEqual(response.status_code, 201, response.data)
-        prior.refresh_from_db(); self.assertFalse(prior.current)
-        result = self.run_calc(); group = result.payload['tank_groups'][0]
-        self.assertTrue(group['low_stock']); self.assertEqual(group['threshold_attestation'], response.data['id'])
+        # The limit drives a warning only: no figure depends on it, so the result stands.
+        prior.refresh_from_db(); self.assertTrue(prior.current)
+        url = '/api/trading-days/2026-01-01/physical/'
+        shown = self.client.get(url).data; group = shown['tank_groups'][0]
+        self.assertEqual(shown['id'], prior.id); self.assertTrue(group['low_stock']); self.assertEqual(group['threshold_attestation'], response.data['id'])
         self.assertEqual(self.client.post(endpoint, data, format='json').status_code, 400)
-        with patch('daily_ops.services.physical.invalidate', side_effect=RuntimeError('failure')):
+        with patch('daily_ops.services.alerts.schedule_refresh', side_effect=RuntimeError('failure')):
             with self.assertRaises(RuntimeError):
                 self.client.post(endpoint, {**data,'expected_revision':response.data['id'], 'threshold':'500'}, format='json')
-        result.refresh_from_db(); self.assertTrue(result.current)
         self.assertEqual(self.tank.threshold_attestations.count(), 1)
         corrected = self.client.post(endpoint, {**data, 'expected_revision':response.data['id'], 'threshold':'500', 'reason':'Corrected original records'}, format='json')
         self.assertEqual(corrected.status_code, 201)
         self.assertEqual(corrected.data['supersedes'], response.data['id'])
-        result.refresh_from_db(); self.assertFalse(result.current)
-        updated = self.run_calc(); self.assertFalse(updated.payload['tank_groups'][0]['low_stock'])
+        prior.refresh_from_db(); self.assertTrue(prior.current); self.assertIsNone(prior.payload['tank_groups'][0]['low_stock'])
+        self.assertFalse(self.client.get(url).data['tank_groups'][0]['low_stock'])
+        self.assertFalse(PhysicalCalculation.objects.exclude(pk=prior.pk).exists())
         self.assertEqual(len(self.client.get(endpoint).data), 2)
 
     def test_combined_invalid_capacity_and_unknown_threshold_remain_separate(self):

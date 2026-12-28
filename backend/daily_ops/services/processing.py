@@ -5,13 +5,15 @@ the durable record of what is still pending or failed, so there is no queue.
 """
 import logging
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404
+from django.utils import timezone
 from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObligation, StageRevision
 from ..stage_models import PROCESSING_FAILED, RESULTS_KEPT_SEPARATELY
 from .access import lock_station_for_actor
-from .financial import calculate_day as financial_day
+from .financial import calculate as calculate_financial, calculate_day as financial_day
 from .month_closure import ClosedAccountingMonth, closed_months, require_open
-from .physical import RAW_BASIS, calculate, calculate_day as physical_day
+from .physical import REPLACED_BY_CURRENT_CHECKS, calculate, calculate_day as physical_day, is_outdated
 from .recalculation_obligations import explain
 from .stages import official_revisions
 
@@ -24,19 +26,19 @@ def not_calculated(status, reason):
     return {'status': status, 'id': None, 'reason': reason, 'reasons': [reason]}
 
 
-def process_day(station, day, actor, *, owner_only=False):
+def process_day(station, day, actor, *, owner_only=False, publishing=False):
     """Physical then financial for the day's official revisions; reuses current results."""
     result = {stage: not_calculated('unavailable', 'No reviewed submission.') for stage in ('physical', 'financial')}
     try:
         with transaction.atomic():
-            station = lock_station_for_actor(station, actor, owner_only=owner_only)
+            station = lock_station_for_actor(station, actor, owner_only=owner_only, publishing=publishing)
             require_open(station, day)
             stages = set(official_revisions(station).filter(day__trading_date=day).values_list('stage', flat=True))
             for stage, calculate in (('physical', physical_day), ('financial', financial_day)):
                 if not stages or (stage == 'physical' and 'operational' not in stages):
                     continue
                 try:
-                    calculation, created = calculate(station, day, actor)
+                    calculation, created = calculate(station, day, actor, publishing=publishing)
                 except (Http404, ClosedAccountingMonth):
                     raise
                 except Exception:
@@ -64,7 +66,7 @@ def outstanding_dates(station, *, after=None, start=None):
     return rows.order_by('trading_date').values_list('trading_date', flat=True).distinct()
 
 
-def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOLLOWING_DAYS, owner_only=False):
+def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOLLOWING_DAYS, owner_only=False, publishing=False):
     """Work through outstanding days in date order, each at most once, up to `limit`."""
     first, results = after, []
     closed = closed_months(station)
@@ -73,43 +75,66 @@ def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOL
                     if value.replace(day=1) not in closed), None)
         if day is None:
             break
-        results.append({'trading_date': day, **process_day(station, day, actor, owner_only=owner_only)})
+        results.append({'trading_date': day, **process_day(station, day, actor, owner_only=owner_only, publishing=publishing)})
         after = day
     # Includes anything skipped for a closed month and anything that failed again.
     return results, list(outstanding_dates(station, start=start, after=first))
 
 
-def outdated_results(station):
-    """Current results whose raw difference was stored on an earlier basis, oldest first."""
-    rows = PhysicalCalculation.objects.filter(
-        station=station, current=True, revision__in=official_revisions(station).values('pk')).order_by('trading_date')
-    return [row for row in rows if row.payload.get('raw_difference_basis') != RAW_BASIS]
+def outdated_days(station):
+    """Dates whose current official results were saved before the current checks, oldest first."""
+    official = official_revisions(station).values('pk')
+    physical = PhysicalCalculation.objects.filter(station=station, current=True, revision__in=official)
+    financial = FinancialCalculation.objects.filter(station=station, current=True).filter(
+        Q(financial_revision__in=official) | Q(operational_revision__in=official))
+    return sorted({row.trading_date for rows in (physical, financial) for row in rows if is_outdated(row.payload)})
 
 
-def raw_differences(payload):
-    return {tank['tank']: tank.get('raw_difference') for tank in payload.get('tank_groups', [])}
+def key_figures(physical, financial):
+    """The headline figures of one day's payloads, for comparing saved with new."""
+    figures = {f"tank {tank['tank']}": tank.get('raw_difference') for tank in (physical or {}).get('tank_groups', [])}
+    figures.update({f"{row['product']} sales": row.get('pump_shortage') for row in (financial or {}).get('products', [])})
+    if financial:
+        figures['cash'] = financial.get('cash', {}).get('cash_discrepancy')
+    return figures
 
 
-def preview_replacement(row):
-    """Stored and new raw difference per tank; writes nothing."""
-    new = raw_differences(calculate(row.revision))
-    return [(tank, old, new.get(tank)) for tank, old in raw_differences(row.payload).items()]
+def preview_replacement(station, day):
+    """Saved and new headline figures; writes nothing."""
+    revisions = {row.stage: row for row in official_revisions(station).filter(day__trading_date=day).select_related('day__station')}
+    op, fin = revisions.get('operational'), revisions.get('financial')
+    saved = [model.objects.filter(station=station, trading_date=day, current=True).first() for model in (PhysicalCalculation, FinancialCalculation)]
+    physical = PhysicalCalculation(station=station, trading_date=day, revision=op, payload=calculate(op)) if op else None
+    old = key_figures(*(row.payload if row else None for row in saved))
+    new = key_figures(physical.payload if physical else None, calculate_financial(station, day, op, fin, physical))
+    return [(name, old.get(name), value) for name, value in new.items()]
 
 
 @transaction.atomic
 def replace_outdated(station, day, actor):
     """Replace one day's results, keeping the earlier versions; any failure keeps them current."""
     lock_station_for_actor(station, actor, owner_only=True)
-    physical, _ = physical_day(station, day, actor, replace_basis=True)
-    financial, _ = financial_day(station, day, actor)
-    return physical, financial
+    require_open(station, day)
+    physical = PhysicalCalculation.objects.filter(station=station, trading_date=day, current=True).first()
+    if physical and is_outdated(physical.payload):
+        physical_day(station, day, actor, replace_outdated=True)
+    else:
+        # The facts are unchanged, so no other day depends on this replacement.
+        FinancialCalculation.objects.filter(station=station, trading_date=day, current=True).update(
+            current=False, invalidated_at=timezone.now(), invalidation_reason=REPLACED_BY_CURRENT_CHECKS)
+    financial_day(station, day, actor)
 
 
-def process_from(station, day, actor):
+def process_following(station, day, actor, *, publishing=False):
+    """Later days whose results depended on this one; repeat to continue past the limit."""
+    done, remaining = process_outstanding(station, actor, after=day, limit=MAX_FOLLOWING_DAYS, publishing=publishing)
+    return {'calculated': [row['trading_date'] for row in done], 'pending': remaining}
+
+
+def process_from(station, day, actor, *, publishing=False):
     """The submitted day, then later days whose results depended on it."""
-    result = process_day(station, day, actor)
-    following, remaining = process_outstanding(station, actor, after=day, limit=MAX_FOLLOWING_DAYS)
-    return {**result, 'following': {'calculated': [row['trading_date'] for row in following], 'pending': remaining}}
+    result = process_day(station, day, actor, publishing=publishing)
+    return {**result, 'following': process_following(station, day, actor, publishing=publishing)}
 
 
 def stored_outcome(station, day):

@@ -74,7 +74,7 @@ def sales_methods(payload, product):
     if payload.get('unresolved_fact_ids'):
         return {kind:None for kind in SALES}
     included=[row for row in facts if row.get('financial_effect') == 'included']
-    if any(row.get('classification') == 'other' for row in included):
+    if any(row.get('classification') == 'other' and number(row.get('amount')) != 0 for row in included):
         return {kind:None for kind in SALES}
     output={}
     for kind in SALES:

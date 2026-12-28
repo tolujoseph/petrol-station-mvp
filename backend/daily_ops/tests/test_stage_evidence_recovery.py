@@ -122,7 +122,7 @@ class EvidenceRecoveryTests(TestCase):
         self.assertEqual(self.api.get(f'/api/stage-evidence/{evidence.pk}/').status_code, 200)
 
     def test_missing_earlier_photograph_does_not_block_a_valid_retake(self):
-        for day, replacement_value in [('2026-02-01', '200'), ('2026-02-02', '100')]:
+        for day, replacement_value in [('2026-02-01', '100'), ('2026-02-02', '200')]:
             with self.subTest(replacement_value=replacement_value):
                 rev = self.create(day=day)
                 facts = [{'nozzle': self.nozzle.id, 'closing': '100'}, {'tank': self.tank.id, 'closing': '20'}]

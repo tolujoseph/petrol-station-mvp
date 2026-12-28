@@ -8,6 +8,8 @@ from .financial_facts import effective_facts
 
 PRODUCT_REQUIRED = ('gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales')
 ANSWER_REQUIRED = {'operational': ('deliveries',), 'financial': ('pos_sales', 'sales_transfer', 'credit_sales', 'expense')}
+# Generator, vehicle and calibration use name their own reason.
+REASON_REQUIRED = ('return', 'other')
 CONFIRMABLE = {'operational': ('deliveries',),
                'financial': ('pos_sales', 'sales_transfer', 'credit_sales', 'repayment', 'expense')}
 NAMES = {'deliveries': 'fuel deliveries', 'gross_cash_sales': 'cash sales', 'actual_remaining_cash': 'counted cash',
@@ -22,6 +24,28 @@ class MissingAnswers(APIException):
     def __init__(self, missing):
         # Assigned directly: DRF would turn fact IDs and nulls into strings.
         self.detail = {'detail': 'Some answers are missing.', 'missing_answers': missing}
+
+
+class MeterBelowOpening(APIException):
+    status_code = 400
+    default_code = 'meter_below_opening'
+
+    def __init__(self, readings):
+        self.detail = {'detail': ' '.join(row['message'] for row in readings), 'meters_below_opening': readings}
+
+
+def reject_backwards_meters(readings):
+    """A nozzle meter only counts up, so a lower closing is a misreading or another meter (R09)."""
+    found = []
+    for row in readings:
+        if row.nozzle_id and row.opening is not None and row.closing < row.opening:
+            pump, nozzle = row.nozzle.pump.label, row.nozzle.label
+            found.append({'reading': row.id, 'nozzle': row.nozzle_id, 'pump': row.nozzle.pump_id,
+                          'opening': str(row.opening), 'closing': str(row.closing),
+                          'message': f'Pump {pump}, nozzle {nozzle}: the closing meter reading {row.closing:,.2f} is lower than the opening reading '
+                                     f'{row.opening:,.2f}. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.'})
+    if found:
+        raise MeterBelowOpening(found)
 
 
 def validate_confirmed_none(stage, keys):
@@ -53,6 +77,12 @@ def reject_contradictions(revision):
 
 def missing_answers(revision):
     missing = []
+    if revision.stage == 'operational':
+        for row in revision.movements.filter(kind__in=REASON_REQUIRED, quantity__gt=0).order_by('id'):
+            if not row.description.strip():
+                what = 'why this fuel was returned' if row.kind == 'return' else 'what this fuel was used for'
+                missing.append({'code': 'movement_reason', 'category': 'movements', 'fact': None, 'movement': row.pk,
+                                'message': f'Say {what}.'})
     if revision.stage == 'financial':
         for fact in effective_facts(revision.financial_facts.order_by('id')):
             name = NAMES.get(fact.classification)
@@ -62,6 +92,14 @@ def missing_answers(revision):
             if fact.classification == 'expense' and fact.amount and not fact.payment_method.strip():
                 missing.append({'code': 'payment_method', 'category': 'expense', 'fact': fact.pk,
                                 'message': 'Choose how this expense was paid, or choose Not sure.'})
+            if not fact.amount or fact.field_version_id or fact.recipient.strip():
+                continue
+            if fact.classification == 'credit_sales':
+                missing.append({'code': 'customer', 'category': 'credit_sales', 'fact': fact.pk,
+                                'message': 'Enter the customer who took this credit.'})
+            if fact.classification == 'expense' and not fact.description.strip():
+                missing.append({'code': 'description', 'category': 'expense', 'fact': fact.pk,
+                                'message': 'Say what this expense was for.'})
     for category in unanswered_categories(revision):
         missing.append({'code': 'deliveries' if category == 'deliveries' else 'category', 'category': category,
                         'fact': None, 'message': f'Enter the {NAMES[category]}, or confirm there were none.'})

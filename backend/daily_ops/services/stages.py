@@ -20,46 +20,50 @@ def official_revisions(station, include_unreviewed=False):
     return rows if include_unreviewed else rows.filter(needs_equipment_review=False, needs_legacy_review=False)
 
 
-def opening_for(reading, *, persist=True):
-    revision = reading.revision
-    day = revision.day.trading_date
+def opening_values(reading, *, include_unreviewed=False):
+    """The one rule for where an opening comes from.
+
+    The latest official closing, unless the owner recorded a replaced meter for this
+    date; a verified opening only where nothing earlier exists. Once a station has a
+    cutover, `official_revisions` starts there and legacy readings are never read (R07).
+    """
+    station, day = reading.revision.day.station, reading.revision.day.trading_date
     kind = {'nozzle_id': reading.nozzle_id} if reading.nozzle_id else {'tank_id': reading.tank_id}
-    previous = (StageReading.objects.filter(revision__in=official_revisions(revision.day.station),
-                                             revision__stage='operational', revision__day__trading_date__lt=day, **kind)
+    official = official_revisions(station, include_unreviewed=include_unreviewed)
+    previous = (StageReading.objects.filter(revision__in=official, revision__stage='operational', revision__day__trading_date__lt=day, **kind)
                 .select_related('revision__day').order_by('-revision__day__trading_date', '-id').first())
+    before = previous.revision.day.trading_date if previous else None
     legacy = None
-    if reading.tank_id and not revision.day.station.operational_cutover:
+    if reading.tank_id and not station.operational_cutover:
         from ..models import TankReading
         from .querysets import official_daily_entry_ids
         # A day with new-stage facts supersedes the old combined calculation.
-        superseded_dates = official_revisions(revision.day.station).filter(stage='operational').values('day__trading_date')
-        legacy = (TankReading.objects.filter(tank_id=reading.tank_id,
-                    daily_entry_id__in=official_daily_entry_ids(revision.day.station),
-                    daily_entry__entry_date__lt=day)
+        superseded_dates = official.filter(stage='operational').values('day__trading_date')
+        legacy = (TankReading.objects.filter(tank_id=reading.tank_id, daily_entry_id__in=official_daily_entry_ids(station),
+                                             daily_entry__entry_date__lt=day)
                   .exclude(daily_entry__entry_date__in=superseded_dates)
                   .select_related('daily_entry').order_by('-daily_entry__entry_date', '-id').first())
-    if legacy and (not previous or legacy.daily_entry.entry_date > previous.revision.day.trading_date):
-        reading.opening = legacy.closing_reading
-        reading.legacy_tank_reading = legacy
-        reading.opening_source = None
-        reading.verified_opening = None
-        reading.opening_gap = legacy.daily_entry.entry_date != day - timedelta(days=1)
-    elif previous:
-        reading.opening = previous.closing
-        reading.opening_source = previous
-        reading.legacy_tank_reading = None
-        reading.verified_opening = None
-        reading.opening_gap = previous.revision.day.trading_date != day - timedelta(days=1)
+    if legacy and (not previous or legacy.daily_entry.entry_date > before):
+        previous, before = None, legacy.daily_entry.entry_date
     else:
-        verified = VerifiedOpening.objects.filter(trading_date=day, **kind).order_by('-verified_at', '-id').first()
-        reading.opening = verified.reading if verified else None
-        reading.verified_opening = verified
-        reading.opening_source = None
-        reading.legacy_tank_reading = None
-        reading.opening_gap = False
+        legacy = None
+    verified = VerifiedOpening.objects.filter(trading_date=day, **kind).order_by('-verified_at', '-id').first()
+    if before and not (verified and verified.meter_replaced):
+        verified = None
+    if verified:
+        previous = legacy = None
+    value = verified.reading if verified else legacy.closing_reading if legacy else previous.closing if previous else None
+    return {'opening': value, 'opening_source': previous, 'legacy_tank_reading': legacy, 'verified_opening': verified,
+            'opening_gap': bool(before) and before != day - timedelta(days=1)}
+
+
+def opening_for(reading, *, persist=True):
+    for name, value in opening_values(reading).items():
+        setattr(reading, name, value)
     if not persist:
         return
     if reading.nozzle_id:
+        day = reading.revision.day.trading_date
         reading.mapping = PumpTankMapping.objects.filter(pump=reading.nozzle.pump, is_current=True, effective_from__lte=day).order_by('-effective_from', '-id').first()
     reading.save(update_fields=['opening', 'opening_source', 'legacy_tank_reading', 'verified_opening', 'opening_gap', 'mapping'])
 

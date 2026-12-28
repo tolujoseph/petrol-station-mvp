@@ -21,6 +21,14 @@ ZERO = Decimal('0')
 # Raw difference = chargeable pump volume - sales-related tank volume (R10).
 # Results without this key compared raw pump movement with raw tank movement.
 RAW_BASIS = 'chargeable_minus_sales_related'
+# Raised whenever a saved physical or financial result gains or changes a figure or a
+# check. Results saved under another number, or none, are outdated until replaced.
+PAYLOAD_VERSION = 2
+REPLACED_BY_CURRENT_CHECKS = 'Replaced by a result with the current checks.'
+
+
+def is_outdated(payload):
+    return payload.get('payload_version') != PAYLOAD_VERSION
 
 
 def raw_basis_applies(payload, tank=None):
@@ -87,6 +95,20 @@ def threshold_for(station, tank, day, snapshot=None):
     except (InvalidOperation, ValueError, TypeError, ValidationError):
         threshold = None
     return threshold, snapshot if not attestation else None, attestation
+
+
+def with_current_thresholds(row):
+    """The saved result with low-stock limits attested since. A limit is not an input to any figure."""
+    if not row.current:
+        return row.payload
+    latest = {}
+    for item in TankThresholdAttestation.objects.filter(tank__station_id=row.station_id, trading_date=row.trading_date).order_by('id'):
+        latest[item.tank_id] = item
+    tanks = [tank if not (item := latest.get(tank['tank'])) else
+             {**tank, 'low_stock_threshold': str(item.threshold), 'threshold_snapshot': None, 'threshold_attestation': item.id,
+              'low_stock_assessment_reason': None, 'low_stock': Decimal(tank['closing']) <= item.threshold}
+             for tank in row.payload.get('tank_groups', [])]
+    return {**row.payload, 'tank_groups': tanks} if latest else row.payload
 
 
 def calculate(revision):
@@ -246,33 +268,32 @@ def calculate(revision):
     incomplete = [{'code': 'deliveries', 'category': 'deliveries', 'amount': None, 'fact_ids': [],
                    'message': 'No answer was recorded for fuel deliveries, so the tank figures assume there were none.'}
                   for _ in unanswered_categories(revision)]
-    return serial({'status': 'available' if complete else 'incomplete', 'totals_complete': complete, 'raw_difference_basis': RAW_BASIS, 'reasons': reasons, 'incomplete': incomplete, 'station_totals': station_totals,
+    return serial({'status': 'available' if complete else 'incomplete', 'payload_version': PAYLOAD_VERSION, 'totals_complete': complete, 'raw_difference_basis': RAW_BASIS, 'reasons': reasons, 'incomplete': incomplete, 'station_totals': station_totals,
                    'nozzles': nozzles, 'pumps': pumps, 'tank_groups': tanks, 'products': products, 'deliveries': deliveries,
                    'equipment_snapshot': revision.equipment_snapshot_id, 'equipment_resolution': revision.equipment_resolution_id})
 
 
 @transaction.atomic
-def _calculate_day(station, day, actor, *, replace_basis=False):
-    station = lock_station_for_actor(station, actor)
+def _calculate_day(station, day, actor, *, replace_outdated=False, publishing=False):
+    station = lock_station_for_actor(station, actor, publishing=publishing)
     require_open(station, day)
     revision = official_revisions(station).filter(stage='operational', day__trading_date=day).select_related('day__station', 'equipment_snapshot', 'equipment_resolution').first()
     if not revision:
         raise ValueError('No reviewed official operational submission exists for this date.')
     previous = PhysicalCalculation.objects.filter(station=station, trading_date=day, current=True).first()
-    outdated = previous and previous.revision_id == revision.id and previous.payload.get('raw_difference_basis') != RAW_BASIS
-    if replace_basis and not outdated:
-        raise ValueError('The current result is not on an earlier basis.')
-    if previous and previous.revision_id == revision.id and not replace_basis:
+    if replace_outdated and not (previous and previous.revision_id == revision.id and is_outdated(previous.payload)):
+        raise ValueError('The current result is not outdated.')
+    if previous and previous.revision_id == revision.id and not replace_outdated:
         from .recalculation_obligations import record_attempt
-        record_attempt(station, day, 'physical', actor, result=previous)
+        record_attempt(station, day, 'physical', actor, result=previous, publishing=publishing)
         return previous, False
     payload = calculate(revision)
-    if replace_basis:
+    if replace_outdated:
         # The facts are unchanged, so no other day depends on this replacement.
         from ..models import FinancialCalculation
         for model in (PhysicalCalculation, FinancialCalculation):
             model.objects.filter(station=station, trading_date=day, current=True).update(
-                current=False, invalidated_at=timezone.now(), invalidation_reason='Raw difference is now worked out after recorded own use and returns.')
+                current=False, invalidated_at=timezone.now(), invalidation_reason=REPLACED_BY_CURRENT_CHECKS)
     else:
         if previous:
             invalidate(station, day, 'Replaced by a new physical calculation.')
@@ -281,20 +302,20 @@ def _calculate_day(station, day, actor, *, replace_basis=False):
     result = PhysicalCalculation.objects.create(station=station, revision=revision, trading_date=day,
         calculated_by=actor, status=payload['status'], payload=payload)
     from .recalculation_obligations import record_attempt
-    record_attempt(station, day, 'physical', actor, result=result)
+    record_attempt(station, day, 'physical', actor, result=result, publishing=publishing)
     return result, True
 
 
-def calculate_day(station, day, actor, *, replace_basis=False):
+def calculate_day(station, day, actor, *, replace_outdated=False, publishing=False):
     try:
-        return _calculate_day(station, day, actor, replace_basis=replace_basis)
+        return _calculate_day(station, day, actor, replace_outdated=replace_outdated, publishing=publishing)
     except (Http404, ClosedAccountingMonth):
         raise
     except Exception:
         import logging
         try:
             from .recalculation_obligations import record_attempt
-            record_attempt(station, day, 'physical', actor, failure='Physical calculation failed; retry later.')
+            record_attempt(station, day, 'physical', actor, failure='Physical calculation failed; retry later.', publishing=publishing)
         except (Http404, ClosedAccountingMonth):
             raise
         except Exception:

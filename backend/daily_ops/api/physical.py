@@ -7,7 +7,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
 from ..models import PhysicalCalculation, StageReading, Tank, TankReading
 from ..services.querysets import official_daily_entry_ids
-from ..services.physical import calculate_day, capacity_for, threshold_for
+from ..services.physical import calculate_day, capacity_for, threshold_for, with_current_thresholds
 from ..services.stages import official_revisions
 from .business_dates import BusinessDateField
 from .foundation import lock_authorized_station, query_date, station_for
@@ -17,7 +17,7 @@ def detail(row):
     return {'id': row.id, 'trading_date': row.trading_date, 'revision': row.revision_id,
             'calculated_at': row.calculated_at, 'calculated_by': row.calculated_by_id,
             'current': row.current, 'invalidated_at': row.invalidated_at,
-            'invalidation_reason': row.invalidation_reason, **row.payload}
+            'invalidation_reason': row.invalidation_reason, **with_current_thresholds(row)}
 
 
 class PhysicalView(APIView):
@@ -190,7 +190,7 @@ class ThresholdAttestationView(APIView):
         from django.http import Http404
         from rest_framework import serializers
         from ..models import TankThresholdAttestation
-        from ..services.physical import invalidate
+        from ..services.alerts import schedule_refresh
         station = station_for(request.user, request=request, write=True)
         class Input(serializers.Serializer):
             trading_date = BusinessDateField()
@@ -209,5 +209,6 @@ class ThresholdAttestationView(APIView):
             if values.get('expected_revision') != (latest.pk if latest else None):
                 raise ValidationError({'expected_revision': 'Threshold attestation changed; reload before editing.'})
             obj = TankThresholdAttestation.objects.create(tank=tank, trading_date=values['trading_date'], threshold=values['threshold'], reason=values['reason'], recorded_by=request.user, supersedes=latest)
-            invalidate(station, values['trading_date'], f'Invalidated by low-stock threshold attestation {obj.pk}.')
+            # The limit only drives the low-stock warning, so every saved result still holds.
+            schedule_refresh(station.id, values['trading_date'])
         return Response({'id': obj.pk, 'tank': tank.pk, 'trading_date': obj.trading_date, 'threshold': str(obj.threshold), 'reason': obj.reason, 'recorded_by': obj.recorded_by_id, 'recorded_at': obj.recorded_at, 'supersedes': obj.supersedes_id}, status=201)

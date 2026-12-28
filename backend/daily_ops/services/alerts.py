@@ -4,6 +4,8 @@ from django.db import transaction
 from django.utils import timezone
 from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObligation, OperationalAlert, NotificationRecipient, NotificationOutbox, Station
 from .access import lock_station_for_actor
+from .financial import station_finding
+from .physical import with_current_thresholds
 from .stages import official_revisions
 from .stage_deadlines import submission_deadline
 from .price_history import price_changes
@@ -40,7 +42,7 @@ def detected_conditions(station, day):
             add('incomplete',gap['category'] if gap['code']=='category' else gap['code'],result_id=result.id,answer=gap['code'],
                 category=gap['category'],message=gap['message'],amount=gap['amount'],fact_ids=gap['fact_ids'])
     if physical:
-        payload=physical.payload
+        payload=with_current_thresholds(physical)
         evaluated.add(('incomplete','deliveries'))
         add_incomplete(physical)
         if physical.status == 'available':
@@ -66,29 +68,38 @@ def detected_conditions(station, day):
     if financial:
         if financial.status == 'available': evaluated.update({'expected_financial','pump_financial','cash','financial_ambiguity'})
         evaluated.update(('incomplete',subject) for subject in
-                         ('product','payment_method','gross_cash_sales','actual_remaining_cash',*ANSWER_REQUIRED['financial']))
+                         ('product','payment_method','unresolved','gross_cash_sales','actual_remaining_cash',*ANSWER_REQUIRED['financial']))
         add_incomplete(financial)
         figures=financial.payload.get('station',{})
         for basis in ('expected','pump'):
             kind=f'{basis}_financial'
             compared=[p for p in financial.payload.get('products',[]) if p.get(f'{basis}_shortage') is not None]
             net=figures.get(f'{basis}_net_discrepancy')
+            provable=[p for p in financial.payload.get('products',[]) if basis=='pump' and p.get('pump_shortage_at_least') is not None]
+            for p in provable:
+                evaluated.update({(kind,p['product']),(kind,'station')})
+                if p.get('pump_shortage_at_least_exceeds_tolerance'):
+                    add(kind,p['product'],result_id=financial.id,product=p['product'],difference=p['pump_shortage_at_least'],at_least=True,
+                        tolerance=p.get('financial_tolerance'),station_net=net)
             if compared:
                 evaluated.update((kind,p['product']) for p in compared)
                 evaluated.add((kind,'station'))
-            elif net is not None:
+            elif net is not None or (basis=='pump' and figures.get('pump_net_shortage_at_least') is not None):
                 # No fuel can be compared, so earlier per-fuel claims no longer stand either.
                 evaluated.add(kind)
-                if Decimal(str(net)) != 0:
-                    add(kind,'station',result_id=financial.id,level='station',net=True,difference=net,tolerance=None,
-                        unattributed_sales=financial.payload.get('unallocated_sales'),
+                value,least=(station_finding(financial.payload) or (0,False)) if basis=='pump' else (Decimal(str(net)),False)
+                if value:
+                    add(kind,'station',result_id=financial.id,level='station',net=True,difference=str(value),tolerance=None,
+                        unattributed_sales=financial.payload.get('unallocated_sales'),**({'at_least':True} if least else {}),
                         note='Station-level net of all fuels. The fuel is not known for some sales, so this is not a result for any one fuel.')
         for product in financial.payload.get('products',[]):
             subject=product.get('product','')
             if product.get('expected_within_tolerance') is False: add('expected_financial',subject,result_id=financial.id,product=subject,difference=product.get('expected_shortage'),tolerance=product.get('financial_tolerance'))
             if product.get('pump_within_tolerance') is False: add('pump_financial',subject,result_id=financial.id,product=subject,difference=product.get('pump_shortage'),tolerance=product.get('financial_tolerance'))
         cash=financial.payload.get('cash',{}).get('cash_discrepancy')
-        if cash is not None: evaluated.add('cash')
+        cash_bound=financial.payload.get('cash',{}).get('cash_shortage_at_least')
+        if cash is not None or cash_bound is not None: evaluated.add('cash')
+        if cash is None and cash_bound is not None: add('cash','',result_id=financial.id,difference=cash_bound,at_least=True)
         if cash is not None and Decimal(str(cash)) != 0: add('cash','',result_id=financial.id,difference=cash)
     if fin and not fin.needs_equipment_review and not fin.needs_legacy_review:
         # Read from price history, not the calculation, and never in `evaluated`:

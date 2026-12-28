@@ -66,7 +66,7 @@ def review_detail(row):
     affected = list(row.revision.financial_facts.filter(lineage_ambiguous=True, financial_effect='included'))
     if row.previous_revision_id:
         affected += list(row.previous_revision.financial_facts.filter(lineage_ambiguous=True, financial_effect='included'))
-    sales_ambiguous = any(f.classification in SALES or f.classification == 'other' for f in affected)
+    sales_ambiguous = any(f.classification in SALES or (f.classification == 'other' and f.amount) for f in affected)
     known = row.impact_known and not sales_ambiguous
     current = official_revisions(row.revision.day.station).filter(stage='financial',day=row.revision.day).first()
     unresolved_current = bool(current and current.financial_facts.filter(lineage_ambiguous=True, financial_effect='included').exists())

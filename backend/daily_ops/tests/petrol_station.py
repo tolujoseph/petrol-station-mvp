@@ -57,7 +57,7 @@ class PetrolStation:
         return [{'classification': 'gross_cash_sales', 'amount': '2000000', **fuel},
                 {'classification': 'pos_sales', 'amount': '1800000', **fuel},
                 {'classification': 'sales_transfer', 'amount': '480000', **fuel},
-                {'classification': 'expense', 'amount': '30000', 'payment_method': paid},
+                {'classification': 'expense', 'amount': '30000', 'payment_method': paid, 'description': 'Generator repair'},
                 {'classification': 'actual_remaining_cash', 'amount': '1965000'}]
 
     def money(self, day=DAY, facts=None, none=('credit_sales',), **kwargs):

@@ -33,12 +33,16 @@ def explain(payload):
             for item in payload.get(key, []):
                 label = f"Tank {item.get(name)}" if name == 'tank' else item.get(name)
                 reasons += [f'{label}: {reason}' for reason in item.get('reasons', [])]
+        # A nozzle's own reason names the reading to check; one its tank already gives is not repeated.
+        given = {reason for tank in payload.get('tank_groups', []) for reason in tank.get('reasons', [])}
+        reasons += [f"Nozzle {item.get('nozzle')}: {reason}" for item in payload.get('nozzles', [])
+                    for reason in item.get('reasons', []) if reason not in given]
     return list(dict.fromkeys(reasons))
 
 
 @transaction.atomic
-def record_attempt(station, day, stage, actor, *, result=None, failure=''):
-    station = lock_station_for_actor(station, actor)
+def record_attempt(station, day, stage, actor, *, result=None, failure='', publishing=False):
+    station = lock_station_for_actor(station, actor, publishing=publishing)
     require_open(station, day)
     row, _ = RecalculationObligation.objects.get_or_create(station=station, trading_date=day, stage=stage)
     status = result.status if result else 'failed'

@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from ..models import FinancialAmbiguityResolution, FinancialCalculation, StageFinancialFact, StageRevision
 from ..services.financial import calculate_day
+from ..services.processing import process_following
 from ..services.financial_review import capture_review
 from ..services.stages import official_revisions, invalidate_after_revision
 from ..services.financial_submission import validate_financial_submission
@@ -139,6 +140,7 @@ class FinancialAmbiguityResolutionView(APIView):
                     impact_recovery_status='pending' if frozen else 'unavailable',impact_recovery_reason=capture_reason,
                     impact_recovery_at=timezone.now() if not frozen else None,impact_recovery_by=request.user if not frozen else None)
                 created = True
+        following = None
         # Calculation is downstream: failure must not undo the submitted resolution.
         current = official_revisions(station).filter(stage='financial',day__trading_date=day).first()
         if current and current.pk == record.revision_id:
@@ -149,6 +151,7 @@ class FinancialAmbiguityResolutionView(APIView):
                 else:
                     record.refresh_from_db()
                     outcome = {'status':calculation.status,'id':calculation.id}
+                    following = process_following(station,day,request.user)
             except ClosedAccountingMonth as exc:
                 outcome = {'status': 'blocked_closed_period', 'reason': str(exc.detail)}
             except Http404:
@@ -158,7 +161,7 @@ class FinancialAmbiguityResolutionView(APIView):
                 outcome = {'status':'unavailable','reason':'Resolution was saved; retry financial recalculation.'}
         else:
             outcome = {'status':'superseded','reason':'A later financial revision is official.'}
-        return Response({**resolution_detail(record),'replayed':not created,'calculation':outcome},status=201 if created else 200)
+        return Response({**resolution_detail(record),'replayed':not created,'calculation':outcome,'following':following},status=201 if created else 200)
 
 
 class FinancialResolutionImpactRecoveryView(APIView):

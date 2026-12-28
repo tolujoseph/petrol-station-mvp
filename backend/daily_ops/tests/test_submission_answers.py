@@ -92,11 +92,12 @@ class AnswerTests(PetrolStation, TestCase):
         first = self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/').data
         self.assertEqual([row['code'] for row in first['incomplete']], ['product', 'payment_method', 'category', 'category', 'category'])
         draft = self.create(DAY, 'financial', reason='Answered now', expected_official_revision=old.id)
-        self.assertEqual(len(self.send(draft, 400)['missing_answers']), 5)
+        self.assertEqual([row['code'] for row in self.send(draft, 400)['missing_answers']],
+                         ['product', 'payment_method', 'description', 'category', 'category', 'category'])
         rows = {row['classification']: row for row in draft['financial_facts']}
         draft = self.patch(draft, confirmed_none=['pos_sales', 'sales_transfer', 'credit_sales'], financial_facts=[
             {'id': rows['gross_cash_sales']['id'], 'amount': '100', 'product_type': 'PMS'},
-            {'id': rows['expense']['id'], 'amount': '10', 'payment_method': 'cash'},
+            {'id': rows['expense']['id'], 'amount': '10', 'payment_method': 'cash', 'description': 'Fuse'},
             {'id': rows['actual_remaining_cash']['id'], 'amount': '90'}])
         self.assertTrue(all(row['source_fact_id'] for row in draft['financial_facts']))
         self.send(draft)
@@ -224,7 +225,7 @@ class ProcessingTests(PetrolStation, TestCase):
 
     def test_calculation_starts_only_after_the_record_is_committed(self):
         seen = []
-        def look(revision, actor):
+        def look(revision, actor, **_):
             seen.append(StageRevision.objects.get(pk=revision.pk).status)
             raise RuntimeError('broken')
         with mock('daily_ops.api.stages.process_submitted_stage', side_effect=look), self.assertLogs('daily_ops.api.stages', 'ERROR'):

@@ -230,7 +230,7 @@ class OpeningInput(serializers.ModelSerializer):
     trading_date = BusinessDateField()
     class Meta:
         model = VerifiedOpening
-        fields = ('id', 'tank', 'nozzle', 'trading_date', 'reading', 'reason', 'verified_by', 'verified_at')
+        fields = ('id', 'tank', 'nozzle', 'trading_date', 'reading', 'reason', 'meter_replaced', 'verified_by', 'verified_at')
         read_only_fields = ('id', 'verified_by', 'verified_at')
 
 
@@ -260,8 +260,13 @@ class OpeningView(APIView):
         tank, nozzle = data.get('tank'), data.get('nozzle')
         if bool(tank) == bool(nozzle) or (tank and tank.station_id != station.id) or (nozzle and nozzle.pump.station_id != station.id):
             raise ValidationError({'detail': 'Choose exactly one equipment item in your station.'})
+        if data.get('meter_replaced'):
+            if not nozzle:
+                raise ValidationError({'meter_replaced': 'Only a pump nozzle has a meter that can be replaced.'})
+            if not data.get('reason', '').strip():
+                raise ValidationError({'reason': 'Say why the meter was replaced or reset.'})
         with transaction.atomic():
-            lock_authorized_station(request, station)
+            lock_authorized_station(request, station, write=True)
             from ..services.month_closure import require_open
             require_open(station, data['trading_date'], onward=True)
             # As with prices, an owner's reasoned correction is allowed; affected days

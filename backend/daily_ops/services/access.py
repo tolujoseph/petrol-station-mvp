@@ -19,14 +19,19 @@ def can_access_station(user, station):
     return (OrganizationMembership.objects.filter(organization_id=station.organization_id,user=user,role=user.role,active=True).exists()
             and StationAssignment.objects.filter(station=station,user=user,role=user.role,active=True).exists())
 
-def lock_station_for_actor(station, actor, *, owner_only=False, allow_supervisor=False):
-    """Recheck access inside a write transaction, locking station before account."""
+def lock_station_for_actor(station, actor, *, owner_only=False, allow_supervisor=False, publishing=False):
+    """Recheck access inside a write transaction, locking station before account.
+
+    `publishing` admits only those who may publish corrections, for the calculation
+    that follows a publication.
+    """
     locked = Station.objects.select_for_update(no_key=True).get(pk=station.pk)
     current = User.objects.select_for_update(no_key=True).filter(pk=actor.pk).first()
     if (current is None or current.access_version != actor.access_version
             or current.role != actor.role or not can_access_station(current, locked)
             or (owner_only and current.role != User.Role.OWNER)
-            or (not allow_supervisor and current.role == User.Role.SUPERVISOR)):
+            or (publishing and not can_publish_corrections(current, locked))
+            or (not allow_supervisor and not publishing and current.role == User.Role.SUPERVISOR)):
         raise Http404
     return locked
 

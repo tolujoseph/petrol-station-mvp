@@ -56,20 +56,32 @@ The production configuration, services, credentials and network behavior need
 verification in the release environment. Local verification status is in
 [RELEASE_READINESS.md](RELEASE_READINESS.md).
 
-### Raw fuel differences stored before the basis change
+### Results saved before the current checks
 
-Raw difference is now chargeable pump volume minus sales-related tank volume.
-Results saved earlier compared raw pump and tank movement, and lack
-`raw_difference_basis`. Deployment does not alter them. For each station, preview:
+Each saved physical and financial result carries `payload_version`. Results with an
+earlier version, or none, lack current figures and checks, and some hold a raw fuel
+difference worked out before own use and returns were taken out. Deployment does not
+alter them; the owner sees `calculation_outdated`. For each station, preview:
 
     python manage.py retry_calculations --station ID --owner OWNER_ID --outdated
 
-Each line shows the stored and new difference per tank; nothing is written. Repeat
-with `--apply` to replace them, using `--limit` (default 31 days) to work in batches.
+Each line shows the saved and new fuel, sales and cash differences; nothing is written.
+Repeat with `--apply` to replace them, using `--limit` (default 31 days) to work in batches.
 Each day is replaced in its own transaction. Earlier physical and financial results
 stay in history. If a day fails, its earlier result stays current and the command
 exits with an error. Days in a closed month are listed and left alone. Repeating
 the command changes nothing already replaced.
+
+### Schedule the calculation retry
+
+One request recalculates at most 14 later days, and a failed calculation stays pending.
+Schedule this for every station, for example hourly, using the platform's job
+scheduler; the application does not schedule it:
+
+    python manage.py retry_calculations --station ID --owner OWNER_ID
+
+It is safe to repeat and exits with an error if a day fails again, which should raise
+the job-failure alert.
 
 ## Existing Omesh Cloud Run service
 

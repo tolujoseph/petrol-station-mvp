@@ -75,7 +75,7 @@ class StageAPITests(TestCase):
         self.assertEqual(nr['opening'], '0.00')
         self.assertIsNone(tr['opening'])
         self.assertEqual(nr['mapping'], self.mapping.pk)
-        later = self.operational('2026-02-03', nozzle='90', tank='990')
+        later = self.operational('2026-02-03', nozzle='110', tank='990')
         nr2 = next(x for x in later['readings'] if x['nozzle'])
         self.assertEqual(nr2['opening'], '100.00')
         self.assertTrue(nr2['opening_gap'])

@@ -211,8 +211,8 @@ calendar date. Submissions after that instant are accepted and returned as late.
   removed by a draft edit. Include the existing `id` in delivery or financial
   facts to edit them in place and preserve linked evidence; facts with evidence
   cannot be removed. Closing readings are nonnegative, but
-  a closing below its opening and a received quantity above or below purchased
-  are preserved. Movement kinds are `return`, `calibration`, `vehicle`,
+  a draft may hold a closing below its opening (submission refuses it for a nozzle), and a
+  received quantity above or below purchased is preserved. Movement kinds are `return`, `calibration`, `vehicle`,
   `generator`, and `other`.
 * A financial patch uses `financial_facts` instead of operational lists:
 
@@ -262,7 +262,9 @@ calendar date. Submissions after that instant are accepted and returned as late.
 * `POST /api/stage-revisions/42/submit/` takes `{"expected_version":2}`.
   Each `gross_cash_sales`, `pos_sales`, `sales_transfer` and `credit_sales` fact
   needs a fuel or `product_unknown`; each `expense` needs a `payment_method`, where
-  `unknown` means Not sure. A row of exactly 0 needs neither. `deliveries` (operational) and `pos_sales`,
+  `unknown` means Not sure. Each `credit_sales` fact also needs a customer (a named field
+  or `recipient`) and each `expense` a named field, `description` or `recipient`. Movements
+  of kind `return` or `other` need a `description`. A row of exactly 0 needs none of these. `deliveries` (operational) and `pos_sales`,
   `sales_transfer`, `credit_sales` and `expense` (financial) each need a row or a
   `confirmed_none` entry. A zero row is an answer. Otherwise the response is 400
   and the draft stays saved:
@@ -273,11 +275,21 @@ calendar date. Submissions after that instant are accepted and returned as late.
                         "message": "Choose the fuel for POS sales, or choose Not sure."}]}
   ```
 
-  `code` is `product`, `payment_method`, `deliveries` or `category`; `fact` is null
-  when the answer concerns a whole category. Missing cash sales or counted cash
+  `code` is `product`, `payment_method`, `customer`, `description`, `movement_reason`,
+  `deliveries` or `category`; `fact` is null when the answer concerns a whole category
+  or a movement. `movement_reason` has category `movements` and adds `movement`, the row ID. Missing cash sales or counted cash
   keep their existing `financial_facts` error. A correction of an older record
   must be answered too. Publishing a proposal does not ask again, because a
   proposal cannot be edited; its gaps appear in `incomplete`.
+  A nozzle closing below its opening is refused with 400, for first records,
+  corrections, proposals and their publication:
+
+  ```json
+  {"detail": "Pump 1, nozzle A: the closing meter reading 499.00 is lower than the opening reading 500.00. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.",
+   "meters_below_opening": [{"reading": 7, "nozzle": 12, "pump": 3, "opening": "500.00", "closing": "499.00", "message": "Pump 1, nozzle A: ..."}]}
+  ```
+
+  A tank that rises without a delivery is not refused; it appears in `attention`.
   Missing known required readings or photographs returns 400 and preserves the
   draft. Repeating a successful submission by its actor returns the same
   submission. Successful submissions remain immutable; a correction is a new
@@ -297,7 +309,8 @@ calendar date. Submissions after that instant are accepted and returned as late.
   lists later dates whose results depended on this one: up to 14 outstanding dates are
   calculated in date order and the rest stay pending. `processing` is null for
   a correction that is only proposed. A calculation failure never undoes the
-  submission. Repeating a submission only calculates a date still outstanding.
+  submission. Repeating a submission calculates only what is still outstanding for that
+  date and the later ones, so it continues past the 14-date limit.
 * `GET /api/stage-revisions/42/`,
   `GET /api/trading-days/2026-02-01/operational/official/`, and
   `GET /api/trading-days/2026-02-01/operational/history/` provide raw facts,
@@ -314,7 +327,18 @@ and the historical pump-to-tank `mapping`. Null opening means missing, not
 zero. An intervening missing calendar date sets `opening_gap`; a historical
 correction retains the original inherited opening but sets
 `opening_is_current` false. Initial openings are accepted only from the owner's
-verified records. Legacy pump-level readings are never converted into nozzle
+verified records. Once a station has an operational cutover, neither a legacy reading
+nor any record before the cutover supplies an opening, including when openings are
+worked out again after a correction.
+
+A previous official closing outranks an ordinary verified opening. For a replaced or
+reset nozzle meter the owner posts to `/api/station/openings/` with the nozzle, the
+`trading_date` of its first reading, the new meter's starting `reading`, a `reason` and
+`meter_replaced: true`. That reading then opens the nozzle on that date, and later days
+follow its closings. The flag is refused for tanks and without a reason. The row keeps
+the owner, time and reason and is never edited; the latest row for the date applies, so
+a later one without the flag withdraws it. Litres pumped on the old meter that day
+before the change are not measured and show as a tank difference. Legacy pump-level readings are never converted into nozzle
 readings. `calculation_status` on a stage stays `unavailable`: a stage holds facts
 only, and its results are read from the physical and financial routes below.
 
@@ -414,6 +438,8 @@ still identify stage financial calculations as unavailable until Milestone 4.
   figures differ on tanks with own use or returns. Those days show
   `calculation_outdated` in `attention`, their raw totals are left out of period
   reports, and operators replace them as described in DEPLOYMENT.md.
+  `payload_version` identifies the figures and checks a physical or financial result
+  carries. A current result with another version, or none, is also `calculation_outdated`.
   `observed_calibration_rate` is `(chargeable pump / sales-related tank) - 1`;
   a zero denominator yields null and `percentage_reason`. Tolerances are
   inclusive, rates are fractions, and decimal results are not rounded before
@@ -501,8 +527,9 @@ station-scoped history. Owners can POST
 `{"trading_date":"2026-02-01","threshold":"500.00","reason":"Verified original records"}`.
 A same-date correction requires `expected_revision` of the latest attestation.
 The actor, reason, timestamp and superseded revision are retained; stale writes
-are rejected. The exact-day attestation invalidates affected current physical
-results transactionally; original submissions and results remain accessible.
+are rejected. The limit only drives the low-stock warning and is not an input to any
+figure, so no result is invalidated. The current physical result is returned with the
+latest attested limit for its date, and the low-stock alert is evaluated again.
 
 For Django administration, non-superuser staff with model permissions can only
 view their own station's registered operational records and users; related
@@ -555,13 +582,24 @@ and `cash.expected_bank_deposit` is then null, never a negative obligation.
 imprest, which are not sales and are not in expected cash.
 
 `incomplete` lists what the record leaves unknown as `{code, category, message,
-amount, fact_ids}`, with `code` `product`, `payment_method`, `category` or
-`blank_line`. A `blank_line` entry names an active field, in force for the trading
+amount, fact_ids}`, with `code` `product`, `payment_method`, `unresolved`, `category` or
+`blank_line`. `unresolved` (category `other`) totals non-zero `other` facts and facts whose
+classification is inconsistent; an `other` row of exactly 0 has no effect. A `blank_line` entry names an active field, in force for the trading
 date and configured when the record was submitted, that has no effective fact while its
 category is not in `confirmed_none`. It adds `field_version` and `field_name`; `amount`
 is null and `fact_ids` lists amounts in the category recorded without a line name.
 It covers cash, POS, transfer and credit sales, expenses and counted cash. An
 explicit 0 clears it. It raises no alert and never changes `status` or a figure.
+
+When money is uncertain, exact figures that depend on it stay null and separate fields
+give the shortage that remains if every uncertain amount is counted in the manager's
+favour: `products[].pump_shortage_at_least` (with
+`pump_shortage_at_least_exceeds_tolerance`), `station.pump_net_shortage_at_least` and
+`cash.cash_shortage_at_least`. Uncertain amounts are sales with no fuel, facts with
+unresolved lineage, `unresolved` facts and, for cash, expenses paid an unknown way.
+Each is null when the exact figure is known, when a needed answer is missing or when no
+shortage is certain. One fuel's excess never reduces another's. A repayment or other
+cash movement with unresolved lineage is null in `cash.other_cash_movements`, not 0.
 
 If any sale above zero has no known fuel, no product comparison is made; `station.sales_comparison_level` is
 `station` instead of `product`, and `station.pump_net_discrepancy` compares all
@@ -792,21 +830,28 @@ Each day has `attention`, an ordered list (high, medium, low severity) of
 are positive decimal strings; the code gives the direction. Codes are
 `overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
 `calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`, `blank_line`,
-`fuel_shortage`, `fuel_excess`, `delivery_shortage`, `delivery_excess`,
+`fuel_shortage`, `fuel_excess`, `tank_rise`, `fuel_movement`, `new_credit`, `delivery_shortage`, `delivery_excess`,
 `delivery_date`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
 `cash_shortfall`, `cash_excess`, `price_change`, `price_set_by_manager`, `correction_waiting` and
 `records_incomplete`. Messages come from saved results. A sales finding with
 `level: "station"` and `net: true` is not a result for any one fuel. The list is never
 empty for a day whose records or results are incomplete. `price_set_by_manager` is
-information only (low severity, no alert): a manager set or changed the selling
+information without an alert, medium when it replaced a price and low when there was none: a manager set or changed the selling
 price effective on that day before its first financial submission. It adds
-`old_price` (absent when there was none), `new_price`, `changed_by` and `changed_at`.
+`old_price` (absent when there was none), `new_price`, `changed_by` and `changed_at`, and when
+the litres are known `litres`, `pump_revenue_at_old_price` and `pump_revenue_at_new_price`.
 There is one entry per change; saving the same amount is not listed, and later
 changes appear only as `price_change`. `blank_line` has `category` and `lines` (names):
 one medium entry per blank cash, POS, transfer or counted-cash line, and one low entry
 each for all blank credit customers and all blank expense lines. A category with no
 answer at all is reported only as `incomplete_answer`, and `product` views omit blank
-lines. Comparisons with the
+lines. `fuel_movement` lists each non-zero movement
+with `kind`, `litres`, `tank`, `product`, `through_nozzle`, `description`, `movement` (row ID)
+and, for metered fuel with a known price, `amount` at the selling price: medium for `return`
+and `other`, low otherwise. `new_credit` (low) has the day's total `amount` and `customers`
+(`name`, `amount`). `tank_rise` (high) is a tank holding more than its opening and recorded
+deliveries allow. A finding with `at_least: true` is the least shortage that remains
+however the uncertain amounts turn out, never an exact figure. Comparisons with the
 tank-based sales estimate and calibration are not repeated here; they remain in
 the results and alerts.
 
@@ -823,7 +868,7 @@ Submission calculates automatically, as do changes to selling or landing prices,
 product settings and verified openings; those POST responses add
 `recalculation: {calculated, pending}` with the affected dates. Operators finish
 pending or failed dates with `manage.py retry_calculations --station ID --owner ID
-[--limit 31]`. It works in date order, skips closed months, reuses current results and
+[--limit 31]`, which should be scheduled (see DEPLOYMENT.md). It works in date order, skips closed months, reuses current results and
 exits with an error if a calculation fails again.
 
 `GET /api/station/recalculate/` lists up to 500 persisted observations from

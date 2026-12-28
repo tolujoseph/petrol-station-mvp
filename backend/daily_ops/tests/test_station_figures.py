@@ -57,7 +57,7 @@ class KnownStationTests(FigureCase):
             with self.subTest(key=key): self.money_is(result['cash'][key], expected)
         self.assertEqual([kind for kind, _ in self.alerts() if kind == 'pump_financial'], ['pump_financial'])
 
-    def test_unknown_fuel_and_payment_method_surface_the_shortfall_for_the_station_only(self):
+    def test_unknown_fuel_and_payment_method_give_only_the_least_shortfall_for_the_fuel(self):
         self.openings(); self.pumps_and_tank()
         self.money(fuel={'product_unknown': True}, paid='unknown')
         result = self.result()
@@ -76,23 +76,24 @@ class KnownStationTests(FigureCase):
         self.assertIsNone(result['cash']['cash_discrepancy'])
         alerts = self.alerts()
         self.assertEqual({key for key in alerts if key[0] in ('pump_financial', 'incomplete')},
-                         {('pump_financial', 'station'), ('incomplete', 'product'), ('incomplete', 'payment_method')})
-        self.assertTrue(alerts[('pump_financial', 'station')].details['net'])
-        self.assertNotIn('product', alerts[('pump_financial', 'station')].details)
+                         {('pump_financial', 'PMS'), ('incomplete', 'product'), ('incomplete', 'payment_method')})
+        # Only petrol is sold here: 4,320,000 pumped less every one of the 4,280,000 recorded.
+        self.assertTrue(alerts[('pump_financial', 'PMS')].details['at_least'])
+        self.money_is(alerts[('pump_financial', 'PMS')].details['difference'], '40000')
         attention = self.attention()
         shortfall = [item for item in attention if item['code'] == 'sales_shortfall']
         self.assertEqual(len(shortfall), 1)
-        self.assertEqual((shortfall[0]['level'], shortfall[0]['net']), ('station', True))
-        self.assertNotIn('product', shortfall[0])
-        self.assertIn('₦40,000 less', shortfall[0]['message'])
-        self.assertIn('Whole station, net of all fuels', shortfall[0]['message'])
-        self.assertEqual(shortfall[0]['alert_id'], alerts[('pump_financial', 'station')].id)
+        self.assertEqual((shortfall[0]['product'], shortfall[0]['at_least']), ('PMS', True))
+        self.assertIn('at least ₦40,000 less', shortfall[0]['message'])
+        # The station's net is the same naira, so it is not told a second time.
+        self.assertNotIn('Whole station', shortfall[0]['message'])
+        self.assertEqual(shortfall[0]['alert_id'], alerts[('pump_financial', 'PMS')].id)
         self.assertEqual({item['answer'] for item in attention if item['code'] == 'incomplete_answer'}, {'product', 'payment_method'})
 
     def test_naming_the_fuel_later_moves_the_shortfall_to_the_fuel_without_two_alerts(self):
         self.openings(); self.pumps_and_tank()
         self.money(fuel={'product_unknown': True})
-        self.assertIn(('pump_financial', 'station'), self.alerts())
+        self.assertTrue(self.alerts()[('pump_financial', 'PMS')].details['at_least'])
         self.as_owner()
         draft = self.create(DAY, 'financial', reason='Fuel confirmed', expected_official_revision=self.official().id)
         self.assertEqual({row['product_unknown'] for row in draft['financial_facts'] if row['classification'] == 'pos_sales'}, {True})
@@ -102,6 +103,7 @@ class KnownStationTests(FigureCase):
         self.send(draft)
         active = {key for key in self.alerts() if key[0] == 'pump_financial'}
         self.assertEqual(active, {('pump_financial', 'PMS')})
+        self.assertNotIn('at_least', self.alerts()[('pump_financial', 'PMS')].details)
 
     def test_attention_reads_in_business_language_and_in_order(self):
         self.openings()
@@ -112,7 +114,8 @@ class KnownStationTests(FigureCase):
         self.assertEqual([item['severity'] for item in attention],
                          sorted((item['severity'] for item in attention), key=['high', 'medium', 'low'].index))
         found = {item['code']: item for item in attention}
-        self.assertEqual(set(found), {'fuel_shortage', 'delivery_shortage', 'sales_shortfall', 'cash_shortfall'})
+        self.assertEqual(set(found), {'fuel_shortage', 'delivery_shortage', 'sales_shortfall', 'cash_shortfall', 'fuel_movement'})
+        self.assertNotIn('alert_id', found.pop('fuel_movement'))
         self.money_is(found['fuel_shortage']['litres'], '150')
         self.assertEqual(found['fuel_shortage']['message'], 'T: 150 L left the tank and is not explained by pump sales or recorded own use.')
         self.assertEqual(found['fuel_shortage']['tank'], self.tank.id)
@@ -120,7 +123,7 @@ class KnownStationTests(FigureCase):
         self.money_is(found['sales_shortfall']['amount'], '40000')
         self.assertEqual(found['sales_shortfall']['product'], 'PMS')
         self.money_is(found['cash_shortfall']['amount'], '5000')
-        self.assertTrue(all('alert_id' in item for item in attention))
+        self.assertTrue(all('alert_id' in item for item in found.values()))
         self.assertIn('₦1,965,000 counted, ₦1,970,000 expected', found['cash_shortfall']['message'])
         # Another fuel's page never shows this fuel or the station's money.
         self.assertEqual(self.codes(product='AGO'), [])
@@ -306,7 +309,7 @@ class SpecificationExampleTests(FigureCase):
         self.money(facts=[{'classification': 'gross_cash_sales', 'amount': '50000', 'product_type': 'PMS'},
                           {'classification': 'pos_sales', 'amount': '30000', 'product_type': 'PMS'},
                           {'classification': 'sales_transfer', 'amount': '10000', 'product_type': 'PMS'},
-                          {'classification': 'credit_sales', 'amount': '10000', 'product_type': 'PMS'},
+                          {'classification': 'credit_sales', 'amount': '10000', 'product_type': 'PMS', 'recipient': 'Ade Farms'},
                           {'classification': 'repayment', 'amount': '5000'}, {'classification': 'deposit', 'amount': '40000'},
                           {'classification': 'actual_remaining_cash', 'amount': '50000'}], none=['expense'])
         result = self.result()
@@ -317,8 +320,8 @@ class SpecificationExampleTests(FigureCase):
 
     def test_only_cash_expenses_reduce_the_cash_expected(self):
         self.cash_only('50000', '45000', none=['pos_sales', 'sales_transfer', 'credit_sales'],
-                       extra=[{'classification': 'expense', 'amount': '4000', 'payment_method': 'cash'},
-                              {'classification': 'expense', 'amount': '2000', 'payment_method': 'pos'}])
+                       extra=[{'classification': 'expense', 'amount': '4000', 'payment_method': 'cash', 'description': 'Repairs'},
+                              {'classification': 'expense', 'amount': '2000', 'payment_method': 'pos', 'description': 'Fuses'}])
         result = self.result()
         self.money_is(result['cash']['expected_remaining_cash'], '46000')
         self.money_is(result['cash']['cash_discrepancy'], '1000')
@@ -328,7 +331,7 @@ class SpecificationExampleTests(FigureCase):
 
     def test_cash_spent_beyond_sales_is_shown_and_is_not_a_negative_deposit(self):
         self.cash_only('1000', '0', none=['pos_sales', 'sales_transfer', 'credit_sales'],
-                       extra=[{'classification': 'expense', 'amount': '4000', 'payment_method': 'cash'}])
+                       extra=[{'classification': 'expense', 'amount': '4000', 'payment_method': 'cash', 'description': 'Repairs'}])
         cash = self.result()['cash']
         self.money_is(cash['expected_remaining_cash'], '-3000')
         self.assertIsNone(cash['expected_bank_deposit'])
@@ -355,7 +358,7 @@ class RawDifferenceTests(FigureCase):
     def tank_day(self, closing, first, moves=(), openings=('6000', '0')):
         self.openings(tank=openings[0], first=openings[1], second='0')
         self.pumps_and_tank(tank=closing, first=first, second='0', confirmed_none=['deliveries'],
-                            movements=[{'tank': self.tank.id, 'kind': kind, 'quantity': quantity, 'through_nozzle': metered} for kind, quantity, metered in moves])
+                            movements=[{'tank': self.tank.id, 'kind': kind, 'quantity': quantity, 'through_nozzle': metered, 'description': 'Hose test'} for kind, quantity, metered in moves])
         return self.physical()
 
     def test_each_movement_leaves_each_side_once(self):
@@ -403,7 +406,7 @@ class EarlierBasisTests(FigureCase):
         self.pumps_and_tank('2026-02-02', '24850', '3700', '2700')
         # As stored before the correction: 4,800 pumped - 5,000 out of the tank = -200.
         for row in PhysicalCalculation.objects.all():
-            payload = row.payload; del payload['raw_difference_basis']
+            payload = row.payload; del payload['raw_difference_basis'], payload['payload_version']
             if row.trading_date.isoformat() == DAY:
                 payload['tank_groups'][0]['raw_difference'] = '-200.00'
                 payload['products'][0]['raw_shortages'] = payload['station_totals']['raw_shortages'] = '200.00'
@@ -422,8 +425,9 @@ class EarlierBasisTests(FigureCase):
         items = {item['code']: item for item in self.attention()}
         self.assertNotIn('fuel_shortage', items)
         self.assertIn('200 L short', items['calculation_outdated']['message'])
-        # The second day has no own use, so its stored figure is the same on either basis.
-        self.assertNotIn('calculation_outdated', self.codes('2026-02-02'))
+        # The second day has no own use, so its fuel figure still stands, but it predates the current checks.
+        later, = [item for item in self.attention('2026-02-02') if item['code'] == 'calculation_outdated']
+        self.assertNotIn('own use', later['message']); self.assertNotIn('tank', later)
         self.as_owner()
         report = self.api.get('/api/station/reports/periods/', {'start': DAY, 'end': DAY}).data['results'][0]['metrics']
         self.assertIsNone(report['physical.raw_shortages']['known_subtotal'])
@@ -481,7 +485,9 @@ class ManagerPriceTests(FigureCase):
         row = self.price('880'); self.money()
         item, = self.entries()
         self.money_is(item['old_price'], '900'); self.money_is(item['new_price'], '880')
-        self.assertEqual((item['severity'], item['product'], item['changed_by']), ('low', 'PMS', self.manager.id))
+        self.assertEqual((item['severity'], item['product'], item['changed_by']), ('medium', 'PMS', self.manager.id))
+        # 4,800 L x 900 and x 880.
+        self.money_is(item['pump_revenue_at_old_price'], '4320000'); self.money_is(item['pump_revenue_at_new_price'], '4224000')
         self.assertEqual(datetime.fromisoformat(item['changed_at']), row.created_at)
         self.assertIn('changed from ₦900 to ₦880 by manager on ', item['message'])
         self.assertIn('before the sales record was submitted', item['message'])
@@ -579,7 +585,7 @@ class BlankLineTests(FigureCase):
         for name in ('Diesel for generator', 'Repairs'): self.line(name, 'expense')
         self.record(self.pos(used), {'classification': 'expense', 'amount': '0'}, none=('pos_sales', 'sales_transfer'))
         self.assertEqual(len(self.blanks()), 4)
-        self.assertEqual([(item['code'], item['severity'], item['lines']) for item in self.attention()], [
+        self.assertEqual([(item['code'], item['severity'], item['lines']) for item in self.attention() if item['code'] == 'blank_line'], [
             ('blank_line', 'low', ['Bola Transport', 'Chidi Foods']), ('blank_line', 'low', ['Diesel for generator', 'Repairs'])])
 
     def test_none_answer_covers_every_line_in_the_category(self):
@@ -647,4 +653,4 @@ class ZeroAmountTests(FigureCase):
     def test_anything_above_zero_still_needs_both(self):
         rev, facts = self.zero_day('0.01', '0.01')
         rejected = self.send(self.patch(rev, financial_facts=facts, confirmed_none=['sales_transfer', 'credit_sales']), 400)
-        self.assertEqual([(row['code'], row['category']) for row in rejected['missing_answers']], [('product', 'pos_sales'), ('payment_method', 'expense')])
+        self.assertEqual([(row['code'], row['category']) for row in rejected['missing_answers']], [('product', 'pos_sales'), ('payment_method', 'expense'), ('description', 'expense')])

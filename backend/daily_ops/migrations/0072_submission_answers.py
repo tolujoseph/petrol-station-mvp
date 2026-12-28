@@ -13,17 +13,26 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='stagefinancialfact',
             name='product_unknown',
-            field=models.BooleanField(default=False),
+            field=models.BooleanField(db_default=False, default=False),
         ),
         migrations.AddField(
             model_name='stagerevision',
             name='confirmed_none',
-            field=models.JSONField(blank=True, default=list),
+            field=models.JSONField(blank=True, db_default=models.Value([], models.JSONField()), default=list),
         ),
         migrations.AlterField(
             model_name='stagerevision',
             name='calculation_reason',
             field=models.TextField(default='Results are recorded with the physical and financial calculations for this date.'),
+        ),
+        migrations.AddField(
+            model_name='verifiedopening',
+            name='meter_replaced',
+            field=models.BooleanField(db_default=False, default=False),
+        ),
+        migrations.AddConstraint(
+            model_name='verifiedopening',
+            constraint=models.CheckConstraint(condition=models.Q(('meter_replaced', False), models.Q(('nozzle__isnull', False), models.Q(('reason', ''), _negated=True)), _connector='OR'), name='opening_replaced_meter_reasoned'),
         ),
         migrations.AddConstraint(
             model_name='stagefinancialfact',

@@ -33,7 +33,8 @@ class HistoricalResolutionRecoveryTests(TestCase):
         self.client.force_authenticate(manager)
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':revision_id,'reason':'Additional sales correction'},format='json')
         self.assertEqual(draft.status_code,201,draft.data)
-        facts=[{'id':f['id'],'amount':str(sales) if f['classification']=='gross_cash_sales' else f['amount']} for f in draft.data['financial_facts']]
+        facts=[{'id':f['id'],'amount':str(sales) if f['classification']=='gross_cash_sales' else f['amount'],
+                **({'description':'Station expense'} if f['classification']=='expense' and not f['description'] else {})} for f in draft.data['financial_facts']]
         changed=self.client.patch(f'/api/stage-revisions/{draft.data["id"]}/',{'expected_version':draft.data['version'],'financial_facts':facts,'confirmed_none':['pos_sales','sales_transfer','credit_sales']},format='json')
         self.assertEqual(changed.status_code,200,changed.data)
         submitted=self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':changed.data['version']},format='json')

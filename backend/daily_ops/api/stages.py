@@ -20,7 +20,7 @@ from ..services.stage_deadlines import is_late, submission_deadline
 from ..services.access import can_access_station, can_publish_corrections
 from ..services.financial_fields import applicable_fields
 from ..services.month_closure import ClosedAccountingMonth
-from ..services.submission_answers import reject_contradictions, require_answers, validate_confirmed_none
+from ..services.submission_answers import reject_backwards_meters, reject_contradictions, require_answers, validate_confirmed_none
 from ..services.stages import official_revisions, opening_for, in_publication_order, invalidate_after_revision, capture_equipment_snapshot
 from ..stage_models import PROCESSING_FAILED, RESULTS_KEPT_SEPARATELY
 from .business_dates import BusinessDateField
@@ -29,10 +29,10 @@ from .foundation import lock_authorized_station, query_date, station_for
 logger = logging.getLogger(__name__)
 
 
-def process_submitted_stage(revision, actor):
+def process_submitted_stage(revision, actor, *, publishing=False):
     """Calculate the day, then later days that depended on it. Facts are already saved."""
     from ..services.processing import process_from
-    return process_from(revision.day.station, revision.day.trading_date, actor)
+    return process_from(revision.day.station, revision.day.trading_date, actor, publishing=publishing)
 
 
 class ReadingInput(serializers.Serializer):
@@ -486,9 +486,9 @@ class SubmissionView(APIView):
         day = rev.day.trading_date
         try:
             # A repeated submission only finishes work the first one left behind.
-            if replayed and not outstanding_dates(station, start=day).filter(trading_date=day).exists():
+            if replayed and not outstanding_dates(station, start=day).exists():
                 return stored_outcome(station, day)
-            return process_submitted_stage(rev, request.user)
+            return process_submitted_stage(rev, request.user, publishing=self.approve_proposal)
         except Http404:
             reason = 'Your station access changed; the record is saved and its calculation is still pending.'
             return {stage: not_calculated('pending', reason) for stage in ('physical', 'financial')}
@@ -590,6 +590,7 @@ class SubmissionView(APIView):
                     opening_for(row)
                     if rev.day.trading_date == station.operational_cutover and not row.verified_opening_id:
                         raise ValidationError({'readings': 'Every applicable nozzle and tank needs a verified cutover opening.'})
+                reject_backwards_meters(rows)
                 if not self.approve_proposal:
                     require_answers(rev)
             else:
