@@ -1,7 +1,7 @@
 """Append-only security events and trusted request context."""
 from contextvars import ContextVar
-from ipaddress import ip_address, ip_network
 from django.conf import settings
+from config.addresses import parse_address, parse_network
 from ..models import SecurityEvent
 
 _current_request = ContextVar('daily_ops_security_request', default=None)
@@ -13,11 +13,11 @@ def reset_request(token): _current_request.reset(token)
 
 def source_ip(request):
     if request is None: return None
-    try: remote=ip_address(request.META.get('REMOTE_ADDR',''))
+    try: remote=parse_address(request.META.get('REMOTE_ADDR',''))
     except ValueError: return None
     trusted=[]
     for item in getattr(settings,'SECURITY_TRUSTED_PROXIES',[]):
-        try: trusted.append(ip_network(item,strict=False))
+        try: trusted.append(parse_network(item))
         except ValueError: continue
     def is_trusted(ip): return any(ip in network for network in trusted)
     if not is_trusted(remote): return str(remote)
@@ -26,7 +26,7 @@ def source_ip(request):
     # Only entries added by our own proxies count, so read from the right and stop
     # at the first address that is not ours. Anything further left is caller-supplied.
     for part in reversed(forwarded.split(',') if forwarded.strip() else []):
-        try: candidate=ip_address(part.strip())
+        try: candidate=parse_address(part)
         except ValueError: return str(nearest)
         if not is_trusted(candidate): return str(candidate)
         nearest=candidate
