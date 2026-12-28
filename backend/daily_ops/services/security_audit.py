@@ -22,12 +22,14 @@ def source_ip(request):
     def is_trusted(ip): return any(ip in network for network in trusted)
     if not is_trusted(remote): return str(remote)
     forwarded=request.META.get('HTTP_X_FORWARDED_FOR','')
-    try:
-        chain=[ip_address(part.strip()) for part in forwarded.split(',') if part.strip()] + [remote]
-    except ValueError:
-        return str(remote)
-    for candidate in reversed(chain):
+    nearest=remote
+    # Only entries added by our own proxies count, so read from the right and stop
+    # at the first address that is not ours. Anything further left is caller-supplied.
+    for part in reversed(forwarded.split(',') if forwarded.strip() else []):
+        try: candidate=ip_address(part.strip())
+        except ValueError: return str(nearest)
         if not is_trusted(candidate): return str(candidate)
+        nearest=candidate
     return str(remote)
 
 

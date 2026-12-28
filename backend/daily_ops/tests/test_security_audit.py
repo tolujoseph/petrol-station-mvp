@@ -1,8 +1,9 @@
 from unittest.mock import patch
 from uuid import uuid4
 from django.contrib import admin
-from django.test import TestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
+from daily_ops.services.security_audit import source_ip
 from daily_ops.models import BankDeposit, SecurityEvent, Station, User
 
 
@@ -141,3 +142,16 @@ class SecurityAuditTests(TestCase):
                                          HTTP_X_FORWARDED_PROTO='https').status_code, 200)
         self.assertEqual(self.client.get(url, REMOTE_ADDR='203.0.113.4',
                                          HTTP_X_FORWARDED_PROTO='https,http').status_code, 301)
+
+
+class ForwardedAddressTests(SimpleTestCase):
+    @override_settings(SECURITY_TRUSTED_PROXIES=['203.0.113.0/24'])
+    def test_only_addresses_added_by_our_proxies_are_believed(self):
+        ours, other, client = '203.0.113.42', '203.0.113.1', '198.51.100.9'
+        for name, remote, header, expected in (
+                ('real client', ours, f'{client}, {other}', client), ('invented first entry', ours, f'10.0.0.1, {client}, {other}', client),
+                ('garbage left of the client', ours, f'nonsense, {client}', client), ('garbage next to our proxy', ours, f'{client}, nonsense, {other}', other),
+                ('only garbage', ours, 'nonsense', ours), ('blank entry', ours, f'{client}, , {other}', other), ('no header', ours, '', ours),
+                ('header sent straight to us', client, '10.0.0.1', client)):
+            with self.subTest(name):
+                self.assertEqual(source_ip(RequestFactory().get('/', REMOTE_ADDR=remote, HTTP_X_FORWARDED_FOR=header)), expected)
