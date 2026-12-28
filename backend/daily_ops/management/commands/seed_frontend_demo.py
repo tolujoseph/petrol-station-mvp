@@ -60,9 +60,10 @@ class Command(BaseCommand):
         edited = write('patch', revision, {
             'expected_version': draft['version'],
             'financial_facts': [
-                {'classification': 'gross_cash_sales', 'amount': '100.00'},
+                {'classification': 'gross_cash_sales', 'amount': '100.00', 'product_unknown': True},
                 {'classification': 'actual_remaining_cash', 'amount': '100.00'},
             ],
+            'confirmed_none': ['pos_sales', 'sales_transfer', 'credit_sales', 'expense'],
         }, 200)
         write('post', revision + 'submit/', {'expected_version': edited['version']}, 200)
         write('post', '/api/trading-days/2026-01-03/financial/draft/', {}, 201)

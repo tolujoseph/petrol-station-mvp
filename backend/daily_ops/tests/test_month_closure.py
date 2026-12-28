@@ -4,6 +4,7 @@ from rest_framework.exceptions import APIException
 from daily_ops.models import AccountingMonthEvent, Station, User
 from daily_ops.services.stages import invalidate_after_revision
 from daily_ops.tests import test_financial_reconciliation
+from daily_ops.tests.answers import answer
 
 
 class MonthClosureTests(TestCase):
@@ -18,6 +19,7 @@ class MonthClosureTests(TestCase):
         fin=self.prepare()
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'reason':'Corrected fact','expected_official_revision':fin.id},format='json')
         self.assertEqual(draft.status_code,201,draft.data)
+        answered=answer(self.client,draft.data)
         bank={'idempotency_key':str(uuid4()),'deposit_date':'2026-01-02','amount':'100','allocations':[{'trading_date':'2026-01-01','amount':'100'}]}
         deposit=self.client.post('/api/station/bank-deposits/',bank,format='json')
         self.assertEqual(deposit.status_code,201,deposit.data)
@@ -33,7 +35,7 @@ class MonthClosureTests(TestCase):
         replay=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'reason':'Corrected fact','expected_official_revision':fin.id},format='json')
         self.assertEqual(replay.status_code,200)
         self.assertEqual(replay.data['id'],draft.data['id'])
-        self.assertEqual(self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':draft.data['version']},format='json').status_code,409)
+        self.assertEqual(self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':answered['version']},format='json').status_code,409)
         self.assertEqual(self.client.post('/api/trading-days/2026-01-01/operational/draft/',{'reason':'correction','expected_official_revision':self.rev.id},format='json').status_code,409)
         changed=dict(bank,idempotency_key=str(uuid4()),supersedes=deposit.data['id'],reason='Correction')
         self.assertEqual(self.client.post('/api/station/bank-deposits/',changed,format='json').status_code,409)
@@ -43,7 +45,7 @@ class MonthClosureTests(TestCase):
         self.assertEqual(AccountingMonthEvent.objects.count(),1)
         reopened=self.client.post(self.endpoint,self.event('reopen'),format='json')
         self.assertEqual(reopened.status_code,201,reopened.data)
-        submitted=self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':draft.data['version']},format='json')
+        submitted=self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':answered['version']},format='json')
         self.assertEqual(submitted.status_code,200,submitted.data)
         self.assertEqual(AccountingMonthEvent.objects.count(),2)
 

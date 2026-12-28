@@ -120,7 +120,7 @@ class DailyEntryTransactionTests(TestCase):
 
     def test_failed_calculation_preserves_submitted_facts(self):
         draft = self.client.post('/api/trading-days/2026-10-09/financial/draft/', {}, format='json').data
-        data = {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'150000'}, {'classification':'actual_remaining_cash','amount':'120000'}]}
+        data = {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'150000','product_type':'PMS'}, {'classification':'actual_remaining_cash','amount':'120000'}], 'confirmed_none':['pos_sales','sales_transfer','credit_sales','expense']}
         draft = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', data, format='json').data
         with patch('daily_ops.api.stages.process_submitted_stage', side_effect=ValueError('Simulated calculation failure')), self.assertLogs('daily_ops.api.stages', level='ERROR'):
             response = self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json')
@@ -133,7 +133,7 @@ class DailyEntryTransactionTests(TestCase):
         from daily_ops.models import EquipmentSnapshot
         EquipmentSnapshot.objects.create(station=self.station, effective_from='2026-01-01', recorded_by=self.manager, tank_ids=[self.tank.id], nozzle_ids=[])
         draft = self.client.post('/api/trading-days/2026-10-10/operational/draft/', {}, format='json').data
-        draft = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'readings':[{'tank':self.tank.id,'closing':'100'}]}, format='json').data
+        draft = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'readings':[{'tank':self.tank.id,'closing':'100'}], 'confirmed_none':['deliveries']}, format='json').data
         response = self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.client.get(f'/api/stage-revisions/{draft["id"]}/').data['status'], 'draft')

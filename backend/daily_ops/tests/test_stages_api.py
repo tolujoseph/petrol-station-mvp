@@ -10,6 +10,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
+from daily_ops.tests.answers import answer
 from daily_ops.models import (DailyEntry, DailyResult, EquipmentSnapshot, Nozzle, Pump, PumpTankMapping, StageEvidence,
                               StageReading, StageRevision, Station, Tank, User, VerifiedOpening)
 
@@ -54,6 +55,7 @@ class StageAPITests(TestCase):
         return response.data
 
     def submit(self, rev):
+        rev = answer(self.api, rev)
         response = self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version': rev['version']}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         return response.data
@@ -97,7 +99,7 @@ class StageAPITests(TestCase):
 
     def test_required_photos_and_stale_edits_preserve_draft(self):
         rev = self.create()
-        rev = self.patch(rev, readings=[{'tank':self.tank.id, 'closing':'2'}])
+        rev = self.patch(rev, confirmed_none=['deliveries'], readings=[{'tank':self.tank.id, 'closing':'2'}])
         self.assertEqual(self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version': rev['version']}, format='json').status_code, 400)
         rev = self.patch(rev, readings=[{'tank':self.tank.id, 'closing':'2'}, {'nozzle':self.nozzle.id, 'closing':'3'}])
         self.assertEqual(self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version': rev['version']}, format='json').status_code, 400)
@@ -113,6 +115,7 @@ class StageAPITests(TestCase):
         correction = self.patch(correction, readings=[{'nozzle':self.nozzle.id,'closing':'105'}, {'tank':self.tank.id,'closing':'1000'}])
         for reading in correction['readings']:
             self.upload(correction, reading['id'])
+        correction = answer(self.api, correction)
         with patch('daily_ops.api.stages.invalidate_after_revision', side_effect=RuntimeError('invalidation failed')):
             with self.assertRaises(RuntimeError):
                 self.api.post(f'/api/stage-revisions/{correction["id"]}/submit/', {'expected_version':correction['version']}, format='json')
@@ -207,7 +210,7 @@ class StageAPITests(TestCase):
         from daily_ops.models import EquipmentSnapshot
         EquipmentSnapshot.objects.all().delete()
         rev = self.create()
-        rev = self.patch(rev, readings=[{'nozzle':self.nozzle.pk, 'closing':'8'}])
+        rev = self.patch(rev, confirmed_none=['deliveries'], readings=[{'nozzle':self.nozzle.pk, 'closing':'8'}])
         self.upload(rev, rev['readings'][0]['id'])
         response = self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json')
         self.assertEqual(response.status_code, 400)
@@ -368,7 +371,7 @@ class StageAPITests(TestCase):
             self.assertEqual(set(snapshot.tank_ids), {self.tank.id, created.data['id']})
             self.api.force_authenticate(self.manager)
             rev = self.create('2026-02-01')
-            rev = self.patch(rev, readings=[{'nozzle':self.nozzle.id,'closing':'1'}, {'tank':self.tank.id,'closing':'2'}])
+            rev = self.patch(rev, confirmed_none=['deliveries'], readings=[{'nozzle':self.nozzle.id,'closing':'1'}, {'tank':self.tank.id,'closing':'2'}])
             for reading in rev['readings']:
                 self.upload(rev, reading['id'])
             self.assertEqual(self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json').status_code, 400)
@@ -440,7 +443,7 @@ class StageAPITests(TestCase):
 
     def test_missing_stored_photo_prevents_submission_without_erasing_draft(self):
         rev = self.create()
-        rev = self.patch(rev, readings=[{'nozzle':self.nozzle.pk,'closing':'1'}, {'tank':self.tank.pk,'closing':'2'}])
+        rev = self.patch(rev, confirmed_none=['deliveries'], readings=[{'nozzle':self.nozzle.pk,'closing':'1'}, {'tank':self.tank.pk,'closing':'2'}])
         for reading in rev['readings']:
             self.upload(rev, reading['id'])
         with patch('django.core.files.storage.filesystem.FileSystemStorage.exists', return_value=False):
@@ -452,7 +455,7 @@ class StageAPITests(TestCase):
     def test_equipment_absent_from_dated_snapshot_cannot_be_submitted(self):
         future = Tank.objects.create(station=self.station, label='Future tank', product_type='PMS')
         rev = self.create()
-        rev = self.patch(rev, readings=[{'nozzle':self.nozzle.id, 'closing':'1'}, {'tank':self.tank.id, 'closing':'2'}, {'tank':future.id, 'closing':'3'}])
+        rev = self.patch(rev, readings=[{'nozzle':self.nozzle.id, 'closing':'1'}, {'tank':self.tank.id, 'closing':'2'}, {'tank':future.id, 'closing':'3'}], confirmed_none=['deliveries'])
         for reading in rev['readings']:
             self.upload(rev, reading['id'])
         response = self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json')
@@ -565,7 +568,7 @@ class StageAPITests(TestCase):
         EquipmentSnapshot.objects.all().delete()
         rev = self.create()
         self.assertEqual(self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json').status_code, 400)
-        rev = self.patch(rev, readings=[{'nozzle':self.nozzle.id, 'closing':'4'}])
+        rev = self.patch(rev, confirmed_none=['deliveries'], readings=[{'nozzle':self.nozzle.id, 'closing':'4'}])
         photo = self.upload(rev, rev['readings'][0]['id'])
         new = User.objects.create_user(username='relief', station=self.station, role='manager')
         self.api.force_authenticate(self.owner)

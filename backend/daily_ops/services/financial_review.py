@@ -10,7 +10,7 @@ KNOWN = SALES | {'actual_remaining_cash', 'expense', 'internal_transfer', 'depos
 
 def fact_snapshot(fact):
     return {'id': fact.pk, 'source_fact': fact.source_fact_id, 'lineage_ambiguous': fact.lineage_ambiguous, 'source_link_untrusted': fact.source_link_untrusted, 'financial_effect':fact.financial_effect, 'classification': fact.classification,
-            'field_version': fact.field_version_id, 'amount': str(fact.amount), 'product_type': fact.product_type,
+            'field_version': fact.field_version_id, 'amount': str(fact.amount), 'product_type': fact.product_type, 'product_unknown': fact.product_unknown,
             'fact_date': fact.fact_date.isoformat() if fact.fact_date else None, 'description': fact.description,
             'reference': fact.reference, 'recipient': fact.recipient, 'payment_method': fact.payment_method}
 

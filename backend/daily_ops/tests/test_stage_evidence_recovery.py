@@ -11,6 +11,7 @@ from django.utils import timezone
 from daily_ops.models import StageEvidence, StageReading, EvidenceRecovery, User
 from daily_ops.tests import test_stages_api
 from daily_ops.api.stages import EvidenceMissing, EvidenceStorageUnavailable
+from daily_ops.tests.answers import answer
 
 
 class EvidenceRecoveryTests(TestCase):
@@ -112,6 +113,7 @@ class EvidenceRecoveryTests(TestCase):
         recovered = self.recover(evidence); self.assertTrue(recovered.data['recovered'])
         restored = evidence.recoveries.get(action='restored')
         evidence.file.storage.delete(restored.storage_name)
+        rev = answer(self.api, rev)
         self.assertEqual(self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/', {'expected_version':rev['version']}, format='json').status_code, 409)
         second = self.recover(evidence); self.assertTrue(second.data['recovered'])
         self.assertEqual(evidence.recoveries.filter(action='restored').count(), 2)
@@ -133,7 +135,7 @@ class EvidenceRecoveryTests(TestCase):
                 original.file.storage.delete(original.file.name)
 
                 facts[0]['closing'] = replacement_value
-                rev = self.patch(rev, readings=facts)
+                rev = answer(self.api, self.patch(rev, readings=facts))
                 submit_path = f'/api/stage-revisions/{rev["id"]}/submit/'
                 body = {'expected_version': rev['version']}
                 self.assertIn(self.api.post(submit_path, body, format='json').status_code, (400, 409))
@@ -252,7 +254,7 @@ class EvidenceRecoveryTests(TestCase):
             ('operational', 'delivery', {'deliveries': [{'tank': self.tank.id, 'delivery_date':'2026-02-01', 'purchased':'3', 'received':'3'}], 'readings': [{'nozzle':self.nozzle.id,'closing':'1'}, {'tank':self.tank.id,'closing':'2'}]}),
             ('financial', 'financial_fact', {'financial_facts': [{'classification':'gross_cash_sales','amount':'3'}, {'classification':'actual_remaining_cash','amount':'1'}]})]:
             with self.subTest(stage=stage):
-                rev = self.patch(self.create(stage=stage), **facts)
+                rev = answer(self.api, self.patch(self.create(stage=stage), **facts))
                 for reading in rev['readings']:
                     self.upload(rev, reading['id'])
                 fact_id = rev['deliveries' if fact == 'delivery' else 'financial_facts'][0]['id']

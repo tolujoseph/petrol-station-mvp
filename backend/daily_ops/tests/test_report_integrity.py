@@ -10,6 +10,7 @@ from rest_framework.test import APIClient
 
 from daily_ops.models import DailyEntry, DailyResult, ProductSettings, Pump, ReconciliationSettings, Station, Tank, User
 from daily_ops.services.invalidation import invalidate_downstream_results
+from daily_ops.tests.answers import answer
 
 
 class ReportIntegrityTests(TestCase):
@@ -55,7 +56,7 @@ class ReportIntegrityTests(TestCase):
         draft = response.data
         response = self.client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'100'}, {'classification':'actual_remaining_cash','amount':'90'}]}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        return response.data
+        return answer(self.client, response.data)
 
     def baseline_and_two_results(self):
         first, _ = self.submit('2026-02-01', '100', '1000', unavailable=True)

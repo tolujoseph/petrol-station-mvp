@@ -111,7 +111,7 @@ class Command(BaseCommand):
             draft = response.json()
             readings = ([{'nozzle':n.id, 'closing':str(100000 + 1000*offset)} for n in nozzles] +
                         [{'tank':t.id, 'closing':str(30000 - 100*(offset % 100))} for t in tanks])
-            response = client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'readings':readings, 'notes':'Synthetic demo readings.'}, content_type='application/json', **host)
+            response = client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'readings':readings, 'confirmed_none':['deliveries'], 'notes':'Synthetic demo readings.'}, content_type='application/json', **host)
             if response.status_code != 200:
                 raise RuntimeError(f'Demo readings failed: {response.content.decode()}')
             draft = response.json()
@@ -133,7 +133,7 @@ class Command(BaseCommand):
                 raise RuntimeError(f'Demo submission failed: {response.content.decode()}')
             response = client.post(f'/api/trading-days/{day}/financial/draft/', {}, content_type='application/json', **host)
             draft = response.json()
-            response = client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'0'}, {'classification':'actual_remaining_cash','amount':'0'}], 'notes':'Synthetic demo figures.'}, content_type='application/json', **host)
+            response = client.patch(f'/api/stage-revisions/{draft["id"]}/', {'expected_version':draft['version'], 'financial_facts':[{'classification':'gross_cash_sales','amount':'0','product_unknown':True}, {'classification':'actual_remaining_cash','amount':'0'}], 'confirmed_none':['pos_sales','sales_transfer','credit_sales','expense'], 'notes':'Synthetic demo figures.'}, content_type='application/json', **host)
             draft = response.json()
             response = client.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version':draft['version']}, content_type='application/json', **host)
             if response.status_code != 200:

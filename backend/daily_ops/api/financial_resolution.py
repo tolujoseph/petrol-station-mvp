@@ -100,13 +100,14 @@ class FinancialAmbiguityResolutionView(APIView):
                 selected = {item['fact_id']:item for item in decisions}
                 revised = StageRevision.objects.create(day=previous.day, stage='financial',status='draft',
                     created_by=request.user,draft_owner=request.user,
-                    previous_revision=previous,legacy_entry=previous.legacy_entry,correction_reason=data['reason'])
+                    previous_revision=previous,legacy_entry=previous.legacy_entry,correction_reason=data['reason'],
+                    confirmed_none=list(previous.confirmed_none))
                 audit = []
                 for fact in facts:
                     choice = selected.get(fact.id)
                     effect = ('included' if choice['decision']=='independent' else 'excluded') if choice else fact.financial_effect
                     new = StageFinancialFact.objects.create(revision=revised, source_fact=fact,field_version_id=fact.field_version_id,
-                        classification=fact.classification,amount=fact.amount,product_type=fact.product_type,fact_date=fact.fact_date,
+                        classification=fact.classification,amount=fact.amount,product_type=fact.product_type,product_unknown=fact.product_unknown,fact_date=fact.fact_date,
                         description=fact.description,reference=fact.reference,recipient=fact.recipient,payment_method=fact.payment_method,
                         financial_effect=effect,lineage_ambiguous=False if choice else fact.lineage_ambiguous)
                     if choice:

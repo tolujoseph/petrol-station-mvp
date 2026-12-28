@@ -70,7 +70,7 @@ def invalidate_after_revision(revision):
     day = revision.day.trading_date
     from .month_closure import require_open
     require_open(revision.day.station, day, onward=True)
-    reason = f'Invalidated by {revision.stage} revision {revision.pk} for {day}; recalculation is not yet available.'
+    reason = f'Invalidated by {revision.stage} revision {revision.pk} for {day}; earlier results no longer apply.'
     if not revision.day.station.operational_cutover:
         DailyEntry.objects.filter(station=revision.day.station, status='submitted', entry_date__gte=day, calculation_status='available').update(
             calculation_status='unavailable', calculation_reason=reason)

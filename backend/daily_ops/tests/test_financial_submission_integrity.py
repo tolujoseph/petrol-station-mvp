@@ -7,6 +7,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from daily_ops.models import (FinancialAmbiguityResolution, FinancialCalculation, StageEvidence, StageFinancialFact, StageRevision)
 from daily_ops.tests import test_financial_reconciliation
+from daily_ops.tests.answers import answer
 
 
 class FinancialSubmissionIntegrityTests(TestCase):
@@ -53,6 +54,7 @@ class FinancialSubmissionIntegrityTests(TestCase):
         self.assertEqual(Decimal(data['cash']['expected_bank_deposit']),781500)
         self.assertIsNone(data['cash']['actual_remaining_cash']); self.assertIsNone(data['cash']['cash_discrepancy'])
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':result.data['revision'],'reason':'Finish correction'},format='json').data
+        draft=answer(self.client,draft)
         rejected=self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':draft['version']},format='json')
         self.assertEqual(rejected.status_code,400,rejected.data)
         self.assertEqual(StageRevision.objects.get(pk=draft['id']).status,'draft')
@@ -81,7 +83,8 @@ class FinancialSubmissionIntegrityTests(TestCase):
         self.assertEqual(history[0]['financial_impact']['after']['id'],retried.data['id'])
         # A later correction and calculation cannot replace the recorded impact.
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':event.revision_id,'reason':'Later correction'},format='json').data
+        draft=answer(self.client,draft)
         self.assertEqual(self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':draft['version']},format='json').status_code,200)
-        later=self.client.post(self.calc); self.assertEqual(later.status_code,201)
+        later=self.client.post(self.calc); self.assertEqual(later.status_code,200)  # Calculated by the submission.
         event.refresh_from_db(); self.assertEqual(event.result_calculation_id,retried.data['id'])
         self.assertNotEqual(later.data['id'],event.result_calculation_id)

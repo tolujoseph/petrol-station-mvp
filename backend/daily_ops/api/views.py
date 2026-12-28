@@ -204,7 +204,9 @@ class StationProductSettingsView(APIView):
                     ProductPrice.objects.create(station=instance.station, product_type=instance.product_type, kind=kind, amount=amount, effective_from=instance.effective_from, created_by=request.user)
         except IntegrityError:
             raise ValidationError({'effective_from': 'A price already exists for this product and effective date.'})
-        return Response(ProductSettingsSerializer(instance).data, status=status.HTTP_201_CREATED)
+        from .foundation import recalculate_from
+        recalculation = recalculate_from(instance.station, instance.effective_from, request.user)
+        return Response({**ProductSettingsSerializer(instance).data, 'recalculation': recalculation}, status=status.HTTP_201_CREATED)
 
 
 class StationReconciliationSettingsView(APIView):

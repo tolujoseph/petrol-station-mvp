@@ -44,7 +44,7 @@ def lock_authorized_station(request, station, *, write=False, review=False):
 
 
 def protect_results(station, day, include_physical=True):
-    # Conservative until dependencies and recalculation are implemented.
+    # An owner changes calculated history only through a reasoned correction.
     from ..models import StageRevision
     legacy_affected = DailyEntry.objects.filter(station=station, status=DailyEntry.Status.SUBMITTED,
                                                 entry_date__gte=day, result__isnull=False).exists()
@@ -52,7 +52,22 @@ def protect_results(station, day, include_physical=True):
     from ..models import PhysicalCalculation
     physical_affected = include_physical and PhysicalCalculation.objects.filter(station=station, trading_date__gte=day, current=True, status='available').exists()
     if legacy_affected or stages_affected or physical_affected:
-        raise ValidationError({'effective_from': 'Existing submitted results or stages may be affected; historical recalculation is not available.'})
+        raise ValidationError({'effective_from': 'Calculated results on or after this date would change. An owner can make this correction by giving a reason.'})
+
+
+def recalculate_from(station, day, actor):
+    """Recalculate days invalidated by a saved configuration change, within a bound.
+
+    The change is already committed, so a failure only leaves days pending.
+    """
+    import logging
+    from ..services.processing import outstanding_dates, process_outstanding
+    results = []
+    try:
+        results, _ = process_outstanding(station, actor, start=day)
+    except Exception:
+        logging.getLogger(__name__).exception('Recalculation after a configuration change failed for station %s from %s', station.pk, day)
+    return {'calculated': [row['trading_date'] for row in results], 'pending': list(outstanding_dates(station, start=day))}
 
 
 def check_model(obj):
@@ -249,7 +264,10 @@ class OpeningView(APIView):
             lock_authorized_station(request, station)
             from ..services.month_closure import require_open
             require_open(station, data['trading_date'], onward=True)
-            protect_results(station, data['trading_date'])
+            # As with prices, an owner's reasoned correction is allowed; affected days
+            # are recalculated and their earlier results kept.
+            if not data.get('reason', '').strip():
+                protect_results(station, data['trading_date'])
             previous = VerifiedOpening.objects.filter(tank=tank, nozzle=nozzle, trading_date=data['trading_date']).exists()
             if previous and not data.get('reason', '').strip():
                 raise ValidationError({'reason': 'A correction requires a reason.'})
@@ -263,7 +281,7 @@ class OpeningView(APIView):
             from ..models import StageRevision
             StageRevision.objects.filter(day__station=station, day__trading_date__gte=data['trading_date'], stage='operational', status='submitted').update(
                 calculation_status='unavailable', calculation_reason=f'Invalidated by verified opening {obj.pk}; historical review is required.')
-        return Response(OpeningInput(obj).data, status=201)
+        return Response({**OpeningInput(obj).data, 'recalculation': recalculate_from(station, data['trading_date'], request.user)}, status=201)
 
 
 class PriceInput(serializers.ModelSerializer):
@@ -351,7 +369,8 @@ class VersionedSettingsView(APIView):
                     invalidate(station, data['effective_from'], f'Invalidated by reconciliation settings {obj.pk}.')
             except IntegrityError:
                 raise ValidationError({'effective_from': 'A configuration already exists for this date.'})
-        return Response(self.serializer_class(obj).data, status=201)
+        return Response({**self.serializer_class(obj).data,
+                         'recalculation': recalculate_from(station, data['effective_from'], request.user)}, status=201)
 
 
 class PriceView(VersionedSettingsView):

@@ -44,7 +44,7 @@ class OperationalPilotTests(TestCase):
         with self.assertRaisesMessage(CommandError, 'Missing verified'):
             call_command('configure_operational_cutover', **args)
         self.enable()
-        rev = self.patch(self.create(), readings=[
+        rev = self.patch(self.create(), confirmed_none=['deliveries'], readings=[
             {'nozzle': self.nozzle.id, 'closing': '110'}, {'tank': self.tank.id, 'closing': '899'},
         ])
         for row in rev['readings']:

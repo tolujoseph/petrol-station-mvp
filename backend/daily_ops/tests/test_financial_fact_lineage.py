@@ -6,6 +6,7 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from daily_ops.models import StageFinancialFact, StageRevision, User
 from daily_ops.tests import test_stages_api
+from daily_ops.tests.answers import answer
 
 
 class FinancialFactLineageTests(TestCase):
@@ -52,6 +53,7 @@ class FinancialFactLineageTests(TestCase):
         rows=[{'id':x['id'],'amount':x['amount']} for x in rev['financial_facts']]
         rows.extend([{'classification':'expense','amount':'1','payment_method':'cash'}, {'field_version':field['id'],'amount':'2'}])
         rev=self.patch(rev,financial_facts=rows)
+        rev=answer(self.api,rev)
         linked=next(x for x in rev['financial_facts'] if x['classification']=='repayment')
         StageFinancialFact.objects.filter(pk=linked['id']).update(classification='pos_sales')
         response=self.api.post(f'/api/stage-revisions/{rev["id"]}/submit/',{'expected_version':rev['version']},format='json')
@@ -75,7 +77,7 @@ class FinancialFactLineageTests(TestCase):
         correction=self.create(stage='financial',reason='Correct recorded amounts',expected_official_revision=official['id'])
         facts=[{'id':x['id'],'amount':('0' if x['classification']=='repayment' else x['amount'])} for x in correction['financial_facts']]
         facts.append({'classification':'pos_sales','amount':'750'})
-        changed=self.patch(correction,financial_facts=facts)
+        changed=self.patch(correction,financial_facts=facts,confirmed_none=['sales_transfer','credit_sales','expense'])
         self.assertEqual(self.submit(changed)['status'],'submitted')
         self.assertEqual(StageFinancialFact.objects.get(revision_id=official['id'],classification='repayment').amount,750)
 

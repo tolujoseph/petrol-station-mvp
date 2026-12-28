@@ -34,7 +34,7 @@ class HistoricalResolutionRecoveryTests(TestCase):
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{'expected_official_revision':revision_id,'reason':'Additional sales correction'},format='json')
         self.assertEqual(draft.status_code,201,draft.data)
         facts=[{'id':f['id'],'amount':str(sales) if f['classification']=='gross_cash_sales' else f['amount']} for f in draft.data['financial_facts']]
-        changed=self.client.patch(f'/api/stage-revisions/{draft.data["id"]}/',{'expected_version':draft.data['version'],'financial_facts':facts},format='json')
+        changed=self.client.patch(f'/api/stage-revisions/{draft.data["id"]}/',{'expected_version':draft.data['version'],'financial_facts':facts,'confirmed_none':['pos_sales','sales_transfer','credit_sales']},format='json')
         self.assertEqual(changed.status_code,200,changed.data)
         submitted=self.client.post(f'/api/stage-revisions/{draft.data["id"]}/submit/',{'expected_version':changed.data['version']},format='json')
         self.assertEqual(submitted.status_code,200,submitted.data)
@@ -48,7 +48,7 @@ class HistoricalResolutionRecoveryTests(TestCase):
         self.assertEqual(price.status_code,201,price.data)
         later=self.later_correction(record.revision_id,manager,810000)
         latest=self.later_correction(later,manager,820000)
-        official=self.client.post(self.calculation); self.assertEqual(official.status_code,201,official.data)
+        official=self.client.post(self.calculation); self.assertEqual(official.status_code,200,official.data)  # Already calculated.
         current_id=official.data['id']; self.assertEqual(official.data['financial_revision'],latest)
         self.assertEqual(Decimal(official.data['station']['accounted_revenue']),820000)
         self.assertEqual(Decimal(official.data['products'][0]['selling_price']['amount']),1300)
@@ -74,7 +74,8 @@ class HistoricalResolutionRecoveryTests(TestCase):
         self.assertTrue(FinancialCalculation.objects.get(pk=current_id).current)
         again=self.client.post(endpoint,{},format='json'); self.assertEqual(again.status_code,200); self.assertTrue(again.data['replayed'])
         self.assertEqual(again.data['financial_impact']['after']['id'],historical.id)
-        self.assertEqual(FinancialCalculation.objects.filter(financial_revision_id=record.revision_id).count(),1)
+        # The price change calculated this revision once; recovery adds exactly one more.
+        self.assertEqual(FinancialCalculation.objects.filter(financial_revision_id=record.revision_id).count(),2)
 
     def test_missing_snapshot_is_explicitly_unavailable_and_never_uses_current(self):
         record=self.failed_resolution()
@@ -98,7 +99,7 @@ class HistoricalResolutionRecoveryTests(TestCase):
         record=self.failed_resolution()
         updated=self.client.post('/api/station/prices/',{'product_type':'PMS','kind':'selling','amount':'1300','effective_from':'2025-06-01','reason':'Verified new price'},format='json')
         self.assertEqual(updated.status_code,201,updated.data)
-        official=self.client.post(self.calculation); self.assertEqual(official.status_code,201,official.data)
+        official=self.client.post(self.calculation); self.assertEqual(official.status_code,200,official.data)  # Already calculated.
         self.assertEqual(official.data['financial_revision'],record.revision_id)
         self.assertEqual(Decimal(official.data['products'][0]['selling_price']['amount']),1300)
         record.refresh_from_db(); self.assertIsNone(record.result_calculation_id)

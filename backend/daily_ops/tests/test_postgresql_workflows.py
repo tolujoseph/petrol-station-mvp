@@ -16,6 +16,7 @@ from daily_ops.models import (BankDeposit, FinancialCalculation, NotificationOut
 from daily_ops.api.foundation import lock_authorized_station
 from daily_ops.services.access import lock_station_for_actor
 from daily_ops.services.recalculation_obligations import record_attempt
+from daily_ops.tests.answers import answer
 
 
 @skipUnless(connection.vendor=='postgresql','Requires PostgreSQL row-lock semantics')
@@ -105,6 +106,7 @@ class PostgreSQLWorkflowConcurrencyTests(TransactionTestCase):
                 def edit(api):
                     return api.patch(path, {
                         'expected_version': original['version'], 'readings': [{'tank': tank.id, 'closing': '200'}],
+                        'confirmed_none': ['deliveries'],
                     }, format='json')
 
                 if upload_first:
@@ -160,8 +162,9 @@ class PostgreSQLWorkflowConcurrencyTests(TransactionTestCase):
         facts=[{'classification':'gross_cash_sales','amount':'100'}, {'classification':'actual_remaining_cash','amount':'100'}]
         edited=self.client.patch(f'/api/stage-revisions/{draft["id"]}/',{'expected_version':draft['version'],'financial_facts':facts},format='json')
         self.assertEqual(edited.status_code,200,edited.data)
+        edited=answer(self.client,edited.data)
         submit=f'/api/stage-revisions/{draft["id"]}/submit/'
-        responses=self.concurrent_posts(submit,[{'expected_version':edited.data['version']}]*2)
+        responses=self.concurrent_posts(submit,[{'expected_version':edited['version']}]*2)
         self.assertEqual(sorted(status for status,_ in responses),[200,200],responses)
         self.assertEqual(StageRevision.objects.filter(stage='financial',status='submitted').count(),1)
         corrections=self.concurrent_posts(url,[{'expected_official_revision':draft['id'],'reason':'First correction'},
@@ -173,7 +176,10 @@ class PostgreSQLWorkflowConcurrencyTests(TransactionTestCase):
         draft=self.client.post('/api/trading-days/2026-01-01/financial/draft/',{},format='json').data
         facts=[{'classification':'gross_cash_sales','amount':'100'}, {'classification':'actual_remaining_cash','amount':'100'}]
         edited=self.client.patch(f'/api/stage-revisions/{draft["id"]}/',{'expected_version':draft['version'],'financial_facts':facts},format='json').data
+        edited=answer(self.client,edited)
         self.client.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':edited['version']},format='json')
+        # Submission already calculated the day; set that aside so both requests race to replace it.
+        self.assertEqual(FinancialCalculation.objects.filter(current=True).update(current=False),1)
         results=self.concurrent_posts('/api/trading-days/2026-01-01/financial-reconciliation/',[{},{}])
         self.assertEqual(sorted(status for status,_ in results),[200,201],results)
         self.assertEqual(FinancialCalculation.objects.filter(current=True).count(),1)
@@ -262,7 +268,7 @@ class PostgreSQLWorkflowConcurrencyTests(TransactionTestCase):
         paths = (
             (f'/api/trading-days/{day}/physical/', {}, 'services.physical', 'lock_station_for_actor', lock_station_for_actor),
             (f'/api/trading-days/{day}/financial-reconciliation/', {}, 'services.financial', 'lock_station_for_actor', lock_station_for_actor),
-            ('/api/station/recalculate/', window, 'api.recalculation', 'lock_authorized_station', lock_authorized_station),
+            ('/api/station/recalculate/', window, 'services.processing', 'lock_station_for_actor', lock_station_for_actor),
             ('/api/station/alerts/', window, 'services.alerts', 'lock_station_for_actor', lock_station_for_actor),
         )
         for path, body, module, function, lock in paths:

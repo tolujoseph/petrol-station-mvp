@@ -4,8 +4,9 @@ from django.test import TestCase, TransactionTestCase
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
-from daily_ops.models import FinancialCorrectionReview, StageRevision
+from daily_ops.models import FinancialCalculation, FinancialCorrectionReview, StageRevision
 from daily_ops.tests import test_stages_api
+from daily_ops.tests.answers import answer
 
 
 class FinancialCorrectionReviewTests(TestCase):
@@ -24,7 +25,7 @@ class FinancialCorrectionReviewTests(TestCase):
         draft=self.create(stage='financial',reason='Correct recorded transactions',expected_official_revision=first['id'])
         items=[{'id':f['id'],'amount':('0' if f['classification']=='repayment' else f['amount'])} for f in draft['financial_facts']]
         items.append({'classification':'pos_sales','amount':'750'})
-        edited=self.patch(draft,financial_facts=items); submitted=self.submit(edited)
+        edited=self.patch(draft,financial_facts=items,confirmed_none=['sales_transfer','credit_sales']); submitted=self.submit(edited)
         flag=submitted['revenue_review']
         self.assertTrue(flag['review_required']); self.assertEqual(Decimal(flag['original_sales']),100)
         self.assertEqual(Decimal(flag['corrected_sales']),850); self.assertEqual(Decimal(flag['sales_change']),750)
@@ -55,7 +56,7 @@ class FinancialCorrectionReviewTests(TestCase):
     def test_legitimate_sales_correction_is_flagged_but_expense_only_is_not(self):
         first=self.original(); draft=self.create(stage='financial',reason='Add separately recorded POS sale',expected_official_revision=first['id'])
         items=[{'id':f['id'],'amount':f['amount']} for f in draft['financial_facts']]+[{'classification':'pos_sales','amount':'15'}]
-        submitted=self.submit(self.patch(draft,financial_facts=items))
+        submitted=self.submit(self.patch(draft,financial_facts=items,confirmed_none=['sales_transfer','credit_sales']))
         self.assertEqual(Decimal(submitted['revenue_review']['sales_change']),15)
         next_draft=self.create(stage='financial',reason='Correct receipt expense',expected_official_revision=submitted['id'])
         edited=[{'id':f['id'],'amount':('26' if f['classification']=='expense' else f['amount'])} for f in next_draft['financial_facts']]
@@ -63,6 +64,9 @@ class FinancialCorrectionReviewTests(TestCase):
         self.assertIsNone(final['revenue_review']); self.assertEqual(FinancialCorrectionReview.objects.count(),1)
         day=self.api.get('/api/trading-days/2026-02-01/').data
         self.assertEqual(day['stages']['financial']['pending_revenue_reviews'],1)
+        calculated=self.api.get('/api/trading-days/2026-02-01/financial-reconciliation/').data
+        self.assertEqual(calculated['financial_revision'],final['id']); self.assertEqual(len(calculated['pending_revenue_reviews']),1)
+        FinancialCalculation.objects.update(current=False)
         unavailable=self.api.get('/api/trading-days/2026-02-01/financial-reconciliation/').data
         self.assertEqual(unavailable['status'],'unavailable'); self.assertEqual(len(unavailable['pending_revenue_reviews']),1)
         recalculated=self.api.post('/api/trading-days/2026-02-01/financial-reconciliation/').data
@@ -91,7 +95,8 @@ class FinancialCorrectionReviewTests(TestCase):
     def test_review_write_failure_rolls_back_submission(self):
         first=self.original(); draft=self.create(stage='financial',reason='Correct POS',expected_official_revision=first['id'])
         items=[{'id':f['id'],'amount':f['amount']} for f in draft['financial_facts']]+[{'classification':'pos_sales','amount':'1'}]
-        draft=self.patch(draft,financial_facts=items)
+        draft=self.patch(draft,financial_facts=items,confirmed_none=['sales_transfer','credit_sales'])
+        draft=answer(self.api,draft)
         with patch('daily_ops.services.financial_review.FinancialCorrectionReview.objects.create',side_effect=RuntimeError('failure')):
             with self.assertRaises(RuntimeError): self.api.post(f'/api/stage-revisions/{draft["id"]}/submit/',{'expected_version':draft['version']},format='json')
         self.assertEqual(StageRevision.objects.get(pk=draft['id']).status,'draft')

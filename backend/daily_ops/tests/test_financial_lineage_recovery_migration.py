@@ -10,6 +10,7 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 from daily_ops.models import User, StageEvidence, StageFinancialFact, FinancialLineageRecovery
+from daily_ops.tests.answers import answer
 
 
 class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
@@ -99,6 +100,7 @@ class MigratedFinancialLineageRecoveryTests(TransactionTestCase):
         self.assertEqual(old_row['inherited_evidence'],[source_evidence.id]); self.assertEqual(new_row['inherited_evidence'],[])
         download=client.get(f'/api/stage-evidence/{evidence.id}/')
         self.assertEqual(b''.join(download.streaming_content),new_bytes)
+        version=answer(client,detail)['version']
         submitted=client.post(f'/api/stage-revisions/{draft.id}/submit/',{'expected_version':version},format='json')
         self.assertEqual(submitted.status_code,200,submitted.data)
         self.assertEqual(len(submitted.data['financial_facts']),6)

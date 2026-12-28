@@ -8,6 +8,9 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+RESULTS_KEPT_SEPARATELY = 'Results are recorded with the physical and financial calculations for this date.'
+PROCESSING_FAILED = 'Downstream processing failed; facts were saved and require review.'
+
 
 class TradingDay(models.Model):
     station = models.ForeignKey('daily_ops.Station', on_delete=models.PROTECT, related_name='trading_days')
@@ -48,7 +51,8 @@ class StageRevision(models.Model):
     notes = models.TextField(blank=True)
     equipment_snapshot = models.ForeignKey('daily_ops.EquipmentSnapshot', on_delete=models.PROTECT, null=True, related_name='revisions')
     calculation_status = models.CharField(max_length=16, default='unavailable')
-    calculation_reason = models.TextField(default='Two-stage reconciliation is not yet implemented.')
+    calculation_reason = models.TextField(default=RESULTS_KEPT_SEPARATELY)
+    confirmed_none = models.JSONField(default=list, blank=True)
 
     class Meta:
         constraints = [
@@ -131,6 +135,7 @@ class StageFinancialFact(models.Model):
     field_version = models.ForeignKey('daily_ops.FinancialFieldVersion', null=True, blank=True, on_delete=models.PROTECT)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
     product_type = models.CharField(max_length=10, blank=True)
+    product_unknown = models.BooleanField(default=False)
     fact_date = models.DateField(null=True)
     description = models.TextField(blank=True)
     reference = models.CharField(max_length=255, blank=True)
@@ -139,6 +144,7 @@ class StageFinancialFact(models.Model):
 
     class Meta:
         constraints = [models.CheckConstraint(condition=Q(amount__gte=0), name='stage_financial_nonnegative'),
+                       models.CheckConstraint(condition=Q(product_unknown=False) | Q(product_type=''), name='stage_financial_product_or_unknown'),
                        models.UniqueConstraint(fields=['revision', 'source_fact'], condition=Q(source_fact__isnull=False), name='unique_financial_source_per_revision')]
 
 

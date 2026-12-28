@@ -20,16 +20,19 @@ from ..services.stage_deadlines import is_late, submission_deadline
 from ..services.access import can_access_station, can_publish_corrections
 from ..services.financial_fields import applicable_fields
 from ..services.month_closure import ClosedAccountingMonth
+from ..services.submission_answers import reject_contradictions, require_answers, validate_confirmed_none
 from ..services.stages import official_revisions, opening_for, in_publication_order, invalidate_after_revision, capture_equipment_snapshot
+from ..stage_models import PROCESSING_FAILED, RESULTS_KEPT_SEPARATELY
 from .business_dates import BusinessDateField
 from .foundation import lock_authorized_station, query_date, station_for
 
 logger = logging.getLogger(__name__)
 
 
-def process_submitted_stage(revision):
-    """Reserved for downstream work; reconciliation is not implemented."""
-    return None
+def process_submitted_stage(revision, actor):
+    """Calculate the day, then later days that depended on it. Facts are already saved."""
+    from ..services.processing import process_from
+    return process_from(revision.day.station, revision.day.trading_date, actor)
 
 
 class ReadingInput(serializers.Serializer):
@@ -68,6 +71,7 @@ class FinancialInput(serializers.Serializer):
     classification = serializers.ChoiceField(required=False, choices=['gross_cash_sales', 'actual_remaining_cash', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'internal_transfer', 'deposit', 'repayment', 'imprest', 'owner_drawing', 'other'])
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0)
     product_type = serializers.ChoiceField(choices=['PMS', 'AGO', ''], required=False, allow_blank=True)
+    product_unknown = serializers.BooleanField(required=False)
     fact_date = BusinessDateField(required=False, allow_null=True)
     description = serializers.CharField(required=False, allow_blank=True)
     reference = serializers.CharField(required=False, allow_blank=True, max_length=255)
@@ -81,6 +85,16 @@ class FinancialInput(serializers.Serializer):
                 raise serializers.ValidationError({'detail': 'Unexpected fields: ' + ', '.join(sorted(unknown))})
         return super().to_internal_value(data)
 
+    def validate(self, attrs):
+        if attrs.get('product_unknown') and attrs.get('product_type'):
+            raise serializers.ValidationError({'product_unknown': 'Choose a fuel or Not sure, not both.'})
+        # A new explicit answer replaces the opposite one already on the draft.
+        if attrs.get('product_unknown'):
+            attrs['product_type'] = ''
+        elif attrs.get('product_type'):
+            attrs['product_unknown'] = False
+        return attrs
+
 
 class DraftInput(serializers.Serializer):
     expected_version = serializers.IntegerField(min_value=1)
@@ -89,6 +103,7 @@ class DraftInput(serializers.Serializer):
     deliveries = DeliveryInput(many=True, required=False)
     movements = MovementInput(many=True, required=False)
     financial_facts = FinancialInput(many=True, required=False)
+    confirmed_none = serializers.ListField(child=serializers.CharField(max_length=40), required=False)
 
     def validate_financial_facts(self, facts):
         ids = [row['id'] for row in facts if 'id' in row]
@@ -149,7 +164,7 @@ def detail(rev):
 
     def financial_fact(fact):
         names = ('id', 'source_fact_id', 'lineage_ambiguous', 'source_link_untrusted', 'financial_effect',
-                 'classification', 'field_version_id', 'product_type', 'fact_date', 'description',
+                 'classification', 'field_version_id', 'product_type', 'product_unknown', 'fact_date', 'description',
                  'reference', 'recipient', 'payment_method')
         return {**{name: getattr(fact, name) for name in names},
                 'amount': str(fact.amount),
@@ -174,7 +189,7 @@ def detail(rev):
             'equipment_resolution': rev.equipment_resolution_id,
             'handovers': list(rev.handovers.values('id', 'from_user_id', 'to_user_id', 'actor_id', 'reason', 'recorded_at', 'request_key')),
             'financial_lineage_recoveries': list(rev.financial_lineage_recoveries.values('id', 'source_fact_id', 'fact_id', 'actor_id', 'recorded_at', 'action', 'reason')),
-            'notes': rev.notes, 'needs_equipment_review': rev.needs_equipment_review, 'needs_legacy_review': rev.needs_legacy_review, 'equipment_snapshot': rev.equipment_snapshot_id, 'equipment_applicability_known': bool(rev.equipment_snapshot_id or rev.equipment_resolution_id), 'calculation_status': rev.calculation_status, 'calculation_reason': rev.calculation_reason,
+            'notes': rev.notes, 'confirmed_none': rev.confirmed_none, 'needs_equipment_review': rev.needs_equipment_review, 'needs_legacy_review': rev.needs_legacy_review, 'equipment_snapshot': rev.equipment_snapshot_id, 'equipment_applicability_known': bool(rev.equipment_snapshot_id or rev.equipment_resolution_id), 'calculation_status': rev.calculation_status, 'calculation_reason': rev.calculation_reason,
             'readings': readings,
             'deliveries': fields(rev.deliveries, ['id', 'tank_id', 'delivery_date', 'purchased', 'received', 'supplier', 'reference']),
             'movements': fields(rev.movements, ['id', 'tank_id', 'kind', 'quantity', 'through_nozzle', 'description']),
@@ -311,13 +326,14 @@ class DraftCreateView(APIView):
                 raise ValidationError({'legacy_entry': 'Provide the current legacy entry ID and a correction reason.'})
             elif not legacy and expected_legacy is not None:
                 raise ValidationError({'legacy_entry': 'No current legacy submission exists for this date.'})
-            rev = StageRevision.objects.create(day=day, stage=stage, created_by=request.user, draft_owner=request.user, previous_revision=latest, legacy_entry=legacy, correction_reason=reason)
+            rev = StageRevision.objects.create(day=day, stage=stage, created_by=request.user, draft_owner=request.user, previous_revision=latest, legacy_entry=legacy, correction_reason=reason,
+                                               confirmed_none=list(latest.confirmed_none) if latest else [])
             # Preserve every source fact; evidence remains on its immutable source.
             if stage == 'financial' and latest:
                 for fact in latest.financial_facts.all():
                     StageFinancialFact.objects.create(revision=rev, source_fact=fact, field_version_id=fact.field_version_id, lineage_ambiguous=fact.lineage_ambiguous, financial_effect=fact.financial_effect,
                         classification=fact.classification, amount=fact.amount, product_type=fact.product_type,
-                        fact_date=fact.fact_date, description=fact.description, reference=fact.reference,
+                        product_unknown=fact.product_unknown, fact_date=fact.fact_date, description=fact.description, reference=fact.reference,
                         recipient=fact.recipient, payment_method=fact.payment_method)
         return Response(detail(rev), status=201)
 
@@ -443,8 +459,11 @@ class RevisionView(APIView):
                 removed.delete()
             if 'notes' in data:
                 rev.notes = data['notes']
+            if 'confirmed_none' in data:
+                rev.confirmed_none = validate_confirmed_none(rev.stage, data['confirmed_none'])
+            reject_contradictions(rev)
             rev.version += 1
-            rev.save(update_fields=['notes', 'version'])
+            rev.save(update_fields=['notes', 'confirmed_none', 'version'])
         return Response(detail(rev))
 
 
@@ -454,6 +473,40 @@ class SubmissionView(APIView):
 
     def post(self, request, revision_id):
         station = station_for(request.user, request=request, review=self.approve_proposal)
+        rev, replayed = self.record(request, revision_id, station)
+        if rev.status == 'proposed':
+            return Response({**detail(rev), 'processing': None})
+        processing = self.process(request, station, rev, replayed)
+        rev.refresh_from_db()
+        return Response({**detail(rev), 'processing': processing})
+
+    def process(self, request, station, rev, replayed):
+        """Runs after the facts commit, so no failure here can undo the submission."""
+        from ..services.processing import not_calculated, outstanding_dates, stored_outcome
+        day = rev.day.trading_date
+        try:
+            # A repeated submission only finishes work the first one left behind.
+            if replayed and not outstanding_dates(station, start=day).filter(trading_date=day).exists():
+                return stored_outcome(station, day)
+            return process_submitted_stage(rev, request.user)
+        except Http404:
+            reason = 'Your station access changed; the record is saved and its calculation is still pending.'
+            return {stage: not_calculated('pending', reason) for stage in ('physical', 'financial')}
+        except Exception:
+            logger.exception('Downstream stage processing failed for %s', rev.pk)
+            try:
+                with transaction.atomic():
+                    lock_authorized_station(request, station, review=self.approve_proposal)
+                    from ..services.month_closure import require_open
+                    require_open(station, day)
+                    StageRevision.objects.filter(pk=rev.pk, calculation_reason=RESULTS_KEPT_SEPARATELY).update(
+                        calculation_status='unavailable', calculation_reason=PROCESSING_FAILED)
+            except (Http404, ClosedAccountingMonth):
+                pass
+            return {stage: not_calculated('failed', PROCESSING_FAILED) for stage in ('physical', 'financial')}
+
+    def record(self, request, revision_id, station):
+        """Make the revision official (or a proposal). Returns it and whether this was a replay."""
         with transaction.atomic():
             station = (lock_authorized_station(request, station, review=True) if self.approve_proposal
                        else lock_authorized_station(request, station))
@@ -462,14 +515,14 @@ class SubmissionView(APIView):
                 if not station.operational_cutover or not can_publish_corrections(request.user, station):
                     raise Http404
                 if rev.status == 'submitted' and rev.published_by_id == request.user.id:
-                    return Response(detail(rev))
+                    return rev, True
                 if rev.status != 'proposed':
                     raise Http404
             else:
                 if rev.status in ('submitted', 'proposed'):
                     if rev.submitted_by_id != request.user.id:
                         raise Http404
-                    return Response(detail(rev))
+                    return rev, True
                 if (rev.draft_owner_id or rev.created_by_id) != request.user.id:
                     raise Http404
             if station.operational_cutover and rev.day.trading_date < station.operational_cutover:
@@ -537,9 +590,13 @@ class SubmissionView(APIView):
                     opening_for(row)
                     if rev.day.trading_date == station.operational_cutover and not row.verified_opening_id:
                         raise ValidationError({'readings': 'Every applicable nozzle and tank needs a verified cutover opening.'})
+                if not self.approve_proposal:
+                    require_answers(rev)
             else:
                 from ..services.financial_submission import validate_financial_submission
-                validate_financial_submission(rev, station)
+                # A proposal made before answers were required cannot be edited, so
+                # publishing it leaves any gap visible instead of blocking it.
+                validate_financial_submission(rev, station, require_answers=not self.approve_proposal)
             proposal = (station.operational_cutover and rev.previous_revision_id and
                         not self.approve_proposal and not can_publish_corrections(request.user, station))
             rev.status = 'proposed' if proposal else 'submitted'
@@ -553,29 +610,11 @@ class SubmissionView(APIView):
             rev.save(update_fields=['status', 'submitted_at', 'submitted_by', 'published_at', 'published_by',
                                     'version', 'equipment_snapshot', 'equipment_resolution'])
             if proposal:
-                return Response(detail(rev))
+                return rev, False
             from ..services.financial_review import capture_review
             capture_review(rev)
             invalidate_after_revision(rev)
-        # Optional downstream processing runs after the facts commit. A failure
-        # here cannot undo the completed submission or historical invalidation.
-        try:
-            process_submitted_stage(rev)
-        except Exception:
-            logger.exception('Downstream stage processing failed for %s', rev.pk)
-            try:
-                with transaction.atomic():
-                    lock_authorized_station(request, station)
-                    from ..services.month_closure import require_open
-                    require_open(station, rev.day.trading_date)
-                    StageRevision.objects.filter(
-                        pk=rev.pk, calculation_reason='Two-stage reconciliation is not yet implemented.'
-                    ).update(calculation_status='unavailable',
-                             calculation_reason='Downstream processing failed; facts were saved and require review.')
-            except (Http404, ClosedAccountingMonth):
-                pass
-            rev.refresh_from_db()
-        return Response(detail(rev))
+        return rev, False
 
 
 class FinancialLineageRecoveryView(APIView):
@@ -607,7 +646,7 @@ class FinancialLineageRecoveryView(APIView):
                 raise ValidationError({'expected_version': 'Draft has changed; reload it.'})
             if rev.financial_facts.filter(source_fact=source).exists():
                 raise ValidationError({'source_fact': 'This source is already represented.'})
-            names = ('classification', 'field_version_id', 'amount', 'product_type', 'fact_date', 'description', 'reference', 'recipient', 'payment_method')
+            names = ('classification', 'field_version_id', 'amount', 'product_type', 'product_unknown', 'fact_date', 'description', 'reference', 'recipient', 'payment_method')
             fact = StageFinancialFact.objects.create(revision=rev, source_fact=source, lineage_ambiguous=source.lineage_ambiguous, financial_effect=source.financial_effect, **{name: getattr(source, name) for name in names})
             event = FinancialLineageRecovery.objects.create(revision=rev, source_fact=source, fact=fact,
                 actor=request.user, action='restored', reason=rev.correction_reason)
