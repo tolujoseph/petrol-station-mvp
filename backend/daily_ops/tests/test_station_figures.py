@@ -401,7 +401,7 @@ class RawDifferenceTests(FigureCase):
                 for model in (FinancialCalculation, PhysicalCalculation): model.objects.all().delete()
                 result = self.api.post(f'/api/trading-days/{DAY}/physical/').data
                 tank, product = result['tank_groups'][0], result['products'][0]
-                self.assertIsNone(tank['raw_difference'])
+                self.assertIsNone(tank['raw_difference']); self.assertIsNone(tank['raw_within_tolerance'])
                 if short is None: self.assertIsNone(tank['raw_shortage_at_least'])
                 else: self.money_is(tank['raw_shortage_at_least'], short)
                 self.money_is(product['chargeable_pump_volume'] or product['chargeable_pump_volume_at_least'], sold)
