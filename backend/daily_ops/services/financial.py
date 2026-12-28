@@ -2,9 +2,10 @@
 from collections import defaultdict
 from decimal import Decimal
 from django.db import transaction
+from django.db.models import Min
 from django.http import Http404
 from django.utils import timezone
-from ..models import FinancialAmbiguityResolution, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductSettings, ProductReconciliationSettings, Tank, Nozzle
+from ..models import FinancialAmbiguityResolution, FinancialCalculation, FinancialFieldVersion, PhysicalCalculation, ProductPrice, ProductSettings, ProductReconciliationSettings, Tank, Nozzle
 from .calculations import resolve_price
 from .physical import PAYLOAD_VERSION, serial
 from .access import lock_station_for_actor
@@ -46,6 +47,7 @@ def incomplete_answers(revision, facts, unknown_expenses, unresolved):
 def blank_lines(station, day, revision, facts):
     """Named lines the manager was offered and left empty. A prompt to check, never a missing figure."""
     answered = {f.field_version.key for f in facts if f.field_version_id}
+    first_seen = dict(FinancialFieldVersion.objects.filter(station=station).order_by().values_list('key').annotate(first=Min('created_at')))
     # Lines configured after submission were never shown, so they were not left blank.
     fields = applicable_fields(station, day, as_of=revision.submitted_at).filter(active=True, classification__in=NAMED_LINES)
     found = []
@@ -54,11 +56,13 @@ def blank_lines(station, day, revision, facts):
             continue
         name = NAMES[field.classification]
         unnamed = [f for f in facts if f.classification == field.classification and not f.field_version_id and f.amount]
-        message = f'{field.name} ({name}) was left blank. Enter 0 if there was none.'
+        added_later = first_seen[field.key] > revision.created_at
+        message = (f'{field.name} ({name}) was not filled in. It was added after this record was started, so it may not have been seen.' if added_later
+                   else f'{field.name} ({name}) was left blank. Enter 0 if there was none.')
         if unnamed:
             message += f' ₦{sum((f.amount for f in unnamed), ZERO):,.2f} of {name} was recorded without a line name.'
         found.append({'code': 'blank_line', 'category': field.classification, 'message': message, 'amount': None,
-                      'fact_ids': [f.id for f in unnamed], 'field_version': field.id, 'field_name': field.name})
+                      'fact_ids': [f.id for f in unnamed], 'field_version': field.id, 'field_name': field.name, 'added_later': added_later})
     return found
 
 
@@ -77,22 +81,28 @@ def shortage_bounds(revision, facts, amounts, doubtful, rows, station_pump, pump
                                                 and (f.id in doubtful['lineage'] or not f.product_type))]
     for row in rows:
         product, bound = row['product'], None
-        if row['pump_shortage'] is None and row['pump_revenue'] is not None and sales_known:
+        revenue = row['pump_revenue'] if row['pump_revenue'] is not None else row['pump_revenue_at_least']
+        if row['pump_shortage'] is None and revenue is not None and sales_known:
             possible = sum((f.amount for f in unsure if f.id in doubtful['unresolved'] or f.product_type in ('', product)), ZERO)
-            bound = certain(row['pump_revenue'] - sum((amounts[product][kind] for kind in SALES), ZERO) - possible)
+            bound = certain(revenue - sum((amounts[product][kind] for kind in SALES), ZERO) - possible)
         row['pump_shortage_at_least'] = bound
         row['pump_shortage_at_least_exceeds_tolerance'] = bound > row['financial_tolerance'] if bound is not None and row['financial_tolerance'] is not None else None
-    net = cash = None
-    if pump_net is None and station_pump is not None and sales_known:
+    net = cash = sales_before = cash_before = None
+    if pump_net is None and sales_known:
+        if station_pump is None:
+            station_pump = sum((row['pump_revenue'] or row['pump_revenue_at_least'] or ZERO for row in rows), ZERO)
         recorded = sum((a[kind] for a in amounts.values() for kind in SALES), ZERO)
         # Sales without a fuel are already in `recorded`, so only the doubtful ones are added.
         net = certain(station_pump - recorded - sum((f.amount for f in unsure if f.id in doubtful['unresolved'] | doubtful['lineage']), ZERO))
+        if net is None: sales_before = certain(station_pump - recorded)
     if cash_difference is None and {'gross_cash_sales', 'actual_remaining_cash'} <= types and 'expense' not in unanswered:
         gross, counted = (sum((a[kind] for a in amounts.values()), ZERO) for kind in ('gross_cash_sales', 'actual_remaining_cash'))
         paid = sum((f.amount for f in facts if f.id in doubtful['unresolved'] | doubtful['payment'] | doubtful['cash_expense']
                     or f.id in doubtful['lineage'] and f.classification == 'actual_remaining_cash'), ZERO)
         cash = certain(gross - doubtful['known_cash_expense'] - paid - counted)
-    return net, cash
+        if cash is None: cash_before = certain(gross - doubtful['known_cash_expense'] - counted)
+    # The last two are shortages that only an uncertain amount could explain.
+    return net, cash, sales_before, cash_before
 
 
 def station_finding(payload):
@@ -222,9 +232,12 @@ def calculate(station, day, op, fin, physical):
         if unallocated_sales: reasons.append('Sales without product attribution cannot be allocated.')
         if unresolved: reasons.append('Financial facts have unresolved or inconsistent classifications.')
         vol = lambda k: Decimal(p[k]) if valid_physical and p.get(k) is not None else None
-        expected_vol, pump_vol, sales_vol, consumed = (vol(k) for k in ('expected_sales_volume', 'chargeable_pump_volume', 'sales_related_tank_volume', 'non_sales_consumed'))
+        expected_vol, sales_vol, consumed = (vol(k) for k in ('expected_sales_volume', 'sales_related_tank_volume', 'non_sales_consumed'))
         expected = expected_vol * selling if expected_vol is not None and selling is not None else None
+        # What the pumps sold rests on nozzle readings, so a doubtful tank side does not remove it.
+        pump_vol, pump_vol_least = (Decimal(p[k]) if p and p.get(k) is not None else None for k in ('chargeable_pump_volume', 'chargeable_pump_volume_at_least'))
         pump = pump_vol * selling if pump_vol is not None and selling is not None else None
+        pump_least = pump_vol_least * selling if pump is None and pump_vol_least is not None and selling is not None else None
         fuel = sales_vol * landing if sales_vol is not None and landing is not None else None
         non_sales = consumed * landing if consumed is not None and landing is not None else None
         product_sales_uncertain = any(not f.product_type or f.product_type == product for f in ambiguous_sales)
@@ -240,7 +253,7 @@ def calculate(station, day, op, fin, physical):
                      else settings.financial_tolerance if settings else None)
         rows.append({'product':product, 'pump_volume':pump_vol, 'status':'available' if not reasons else 'partial', 'reasons':reasons,
           'selling_price':selling_source, 'landing_cost':landing_source, 'settings_id':settings.id if settings else None, 'financial_tolerance':tolerance,
-          'expected_revenue':expected, 'pump_revenue':pump, 'accounted_revenue':accounted,
+          'expected_revenue':expected, 'pump_revenue':pump, 'pump_revenue_at_least':pump_least, 'accounted_revenue':accounted,
           'expected_shortage':diff_e, 'pump_shortage':diff_p,
           'expected_within_tolerance':abs(diff_e)<=tolerance if diff_e is not None and tolerance is not None else None,
           'pump_within_tolerance':abs(diff_p)<=tolerance if diff_p is not None and tolerance is not None else None,
@@ -251,8 +264,9 @@ def calculate(station, day, op, fin, physical):
     gross_cash = sum((a['gross_cash_sales'] for a in amounts.values()), ZERO) if 'gross_cash_sales' in fact_types and not any(f.classification == 'gross_cash_sales' for f in ambiguous_facts) else None
     actual_cash = sum((a['actual_remaining_cash'] for a in amounts.values()), ZERO) if 'actual_remaining_cash' in fact_types and not any(f.classification == 'actual_remaining_cash' for f in ambiguous_facts) else None
     expected_cash = gross_cash-cash_expense if cash_expenses_known and gross_cash is not None else None
+    pump_complete = bool(physical and coverage_known and source_products <= set(physical_products))
     def total(key):
-        return sum((r[key] for r in rows), ZERO) if physical_complete and rows and all(r[key] is not None for r in rows) else None
+        return sum((r[key] for r in rows), ZERO) if (pump_complete if key == 'pump_revenue' else physical_complete) and rows and all(r[key] is not None for r in rows) else None
     def subtotal(key):
         values = [r[key] for r in rows if r[key] is not None]
         return sum(values, ZERO) if values else None
@@ -274,12 +288,12 @@ def calculate(station, day, op, fin, physical):
     complete = bool(rows) and not reasons and all(not r['reasons'] for r in rows)
     expected_assessments = [r['expected_within_tolerance'] for r in rows]
     pump_assessments = [r['pump_within_tolerance'] for r in rows]
-    def anomaly(assessments):
+    def anomaly(assessments, covered=physical_complete):
         if any(value is False for value in assessments): return True
-        if not physical_complete or not assessments or any(value is None for value in assessments): return None
+        if not covered or not assessments or any(value is None for value in assessments): return None
         return False
     def direction(key, sign):
-        return sum((max(sign * r[key], ZERO) for r in rows), ZERO) if physical_complete and rows and all(r[key] is not None for r in rows) else None
+        return sum((max(sign * r[key], ZERO) for r in rows), ZERO) if (pump_complete if key == 'pump_shortage' else physical_complete) and rows and all(r[key] is not None for r in rows) else None
     station_net = station_pump-accounted if station_pump is not None and accounted is not None else None
     # With any sale unattributed there is no product comparison, only the station's net figure (R17).
     comparison_level = ('product' if any(r['accounted_revenue'] is not None for r in rows)
@@ -288,7 +302,7 @@ def calculate(station, day, op, fin, physical):
     other_cash = {kind: None if kind in uncertain_kinds else sum((a[kind] for a in amounts.values()), ZERO)
                   for kind in OTHER_CASH_MOVEMENTS if kind in fact_types | uncertain_kinds}
     cash_difference = expected_cash-actual_cash if expected_cash is not None and actual_cash is not None else None
-    net_bound, cash_bound = shortage_bounds(fin, included, amounts, {
+    net_bound, cash_bound, sales_before, cash_before = shortage_bounds(fin, included, amounts, {
         'unresolved': set(unresolved), 'payment': set(unknown_expense_methods), 'lineage': {f.id for f in ambiguous_facts},
         'cash_expense': {f.id for f in ambiguous_cash_expenses}, 'known_cash_expense': cash_expense},
         rows, station_pump, station_net, cash_difference)
@@ -302,13 +316,13 @@ def calculate(station, day, op, fin, physical):
       'unresolved_fact_ids':unresolved, 'shared_operating_expenses':shared['expense'] if fin and not unknown_all and not any(not f.product_type for f in ambiguous_expenses) else None,
       'unallocated_sales':unallocated_sales if gross_present and not unknown_all and not any(not f.product_type for f in ambiguous_sales) else None,
       'known_financial_subtotals':{'accounted_revenue':sum((sum((a[k] for k in SALES), ZERO) for a in amounts.values()), ZERO) if fin else None, 'operating_expenses':sum((a['expense'] for a in amounts.values()), ZERO) if fin else None, 'cash_paid_expenses':cash_expense if fin else None},
-      'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':cash_difference,'cash_shortage_at_least':cash_bound,'expected_bank_deposit':expected_cash if expected_cash is None or expected_cash >= ZERO else None,'other_cash_movements':other_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
+      'cash':{'gross_cash_sales':gross_cash,'cash_paid_expenses':cash_expense if cash_expenses_known else None,'actual_remaining_cash':actual_cash,'expected_remaining_cash':expected_cash,'cash_discrepancy':cash_difference,'cash_shortage_at_least':cash_bound,'cash_shortage_before_uncertain':cash_before,'expected_bank_deposit':expected_cash if expected_cash is None or expected_cash >= ZERO else None,'other_cash_movements':other_cash,'unknown_payment_method_fact_ids':unknown_expense_methods},
       'station':{'expected_revenue':station_expected,'pump_revenue':station_pump,'accounted_revenue':accounted,'sales_comparison_level':comparison_level,
         'expected_net_discrepancy':station_expected-accounted if station_expected is not None and accounted is not None else None,
-        'pump_net_discrepancy':station_net, 'pump_net_shortage_at_least':net_bound,
+        'pump_net_discrepancy':station_net, 'pump_net_shortage_at_least':net_bound, 'pump_net_shortage_before_uncertain':sales_before,
         'expected_shortages':direction('expected_shortage', 1), 'expected_excesses':direction('expected_shortage', -1),
         'pump_shortages':direction('pump_shortage', 1), 'pump_excesses':direction('pump_shortage', -1),
-        'expected_anomaly':anomaly(expected_assessments), 'pump_anomaly':anomaly(pump_assessments),
+        'expected_anomaly':anomaly(expected_assessments), 'pump_anomaly':anomaly(pump_assessments, pump_complete),
         'sales_fuel_cost':total('sales_fuel_cost'),'non_sales_fuel_expense':non_sales_total,'operating_expenses':expenses,'total_expenses':total_expenses,
         'expected_gross_profit':gross_e,'pump_gross_profit':gross_p,'expected_net_profit':gross_e-total_expenses if gross_e is not None and total_expenses is not None else None,'pump_net_profit':gross_p-total_expenses if gross_p is not None and total_expenses is not None else None}})
 

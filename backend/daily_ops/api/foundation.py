@@ -61,13 +61,13 @@ def recalculate_from(station, day, actor):
     The change is already committed, so a failure only leaves days pending.
     """
     import logging
-    from ..services.processing import outstanding_dates, process_outstanding
+    from ..services.processing import calculation_failed, outstanding_dates, process_outstanding
     results = []
     try:
         results, _ = process_outstanding(station, actor, start=day)
     except Exception:
         logging.getLogger(__name__).exception('Recalculation after a configuration change failed for station %s from %s', station.pk, day)
-    return {'calculated': [row['trading_date'] for row in results], 'pending': list(outstanding_dates(station, start=day))}
+    return {'calculated': [row['trading_date'] for row in results if not calculation_failed(row)], 'pending': list(outstanding_dates(station, start=day))}
 
 
 def check_model(obj):
@@ -234,6 +234,24 @@ class OpeningInput(serializers.ModelSerializer):
         read_only_fields = ('id', 'verified_by', 'verified_at')
 
 
+def refuse_unused_opening(station, data):
+    """An opening that would be saved and then ignored must not look as if it worked."""
+    from ..models import StageReading, StageRevision, TradingDay
+    from ..services.stages import opening_values
+    day = data['trading_date']
+    current = opening_values(StageReading(revision=StageRevision(day=TradingDay(station=station, trading_date=day)),
+                                          nozzle=data.get('nozzle'), tank=data.get('tank')), include_unreviewed=True)
+    earlier = current['opening_source'] or current['legacy_tank_reading']
+    if current['verified_opening'] and current['verified_opening'].meter_replaced:
+        raise ValidationError({'detail': f'A replaced meter already sets the opening for {day}, so this reading would not be used. '
+                                         'To change it, send the reading again as a replaced meter with a reason.'})
+    if earlier:
+        since = earlier.revision.day.trading_date if current['opening_source'] else earlier.daily_entry.entry_date
+        advice = ('If the meter was replaced, record it as a replaced meter; if the closing is wrong, correct that day.' if data.get('nozzle')
+                  else 'If that closing is wrong, correct that day.')
+        raise ValidationError({'detail': f'The closing reading of {since} already opens {day}, so this reading would not be used. {advice}'})
+
+
 class OpeningView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -265,6 +283,9 @@ class OpeningView(APIView):
                 raise ValidationError({'meter_replaced': 'Only a pump nozzle has a meter that can be replaced.'})
             if not data.get('reason', '').strip():
                 raise ValidationError({'reason': 'Say why the meter was replaced or reset.'})
+            from ..services.stage_deadlines import LAGOS
+            if data['trading_date'] > timezone.localdate(timezone=LAGOS):
+                raise ValidationError({'trading_date': 'A meter replacement cannot be dated in the future.'})
         with transaction.atomic():
             lock_authorized_station(request, station, write=True)
             from ..services.month_closure import require_open
@@ -276,6 +297,8 @@ class OpeningView(APIView):
             previous = VerifiedOpening.objects.filter(tank=tank, nozzle=nozzle, trading_date=data['trading_date']).exists()
             if previous and not data.get('reason', '').strip():
                 raise ValidationError({'reason': 'A correction requires a reason.'})
+            if not data.get('meter_replaced'):
+                refuse_unused_opening(station, data)
             obj = VerifiedOpening(**data, verified_by=request.user)
             check_model(obj)
             obj.save()

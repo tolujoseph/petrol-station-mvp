@@ -48,6 +48,13 @@ def opening_values(reading, *, include_unreviewed=False):
     else:
         legacy = None
     verified = VerifiedOpening.objects.filter(trading_date=day, **kind).order_by('-verified_at', '-id').first()
+    if previous and reading.nozzle_id and not (verified and verified.meter_replaced):
+        # A replacement dated on an unrecorded day opens the next recorded one, if there is only one.
+        between = {}
+        for row in VerifiedOpening.objects.filter(trading_date__gt=before, trading_date__lt=day, **kind).order_by('verified_at', 'id'):
+            between[row.trading_date] = row
+        replaced = [row for row in between.values() if row.meter_replaced]
+        verified = replaced[0] if len(replaced) == 1 else verified
     if before and not (verified and verified.meter_replaced):
         verified = None
     if verified:

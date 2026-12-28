@@ -34,6 +34,16 @@ class MeterBelowOpening(APIException):
         self.detail = {'detail': ' '.join(row['message'] for row in readings), 'meters_below_opening': readings}
 
 
+def misdated_replacement(row):
+    """Where the owner recorded a new meter that cannot be tied to this day."""
+    from ..models import VerifiedOpening
+    source, day = row.opening_source, row.revision.day.trading_date
+    if source and VerifiedOpening.objects.filter(nozzle_id=row.nozzle_id, meter_replaced=True, trading_date__lte=day,
+                                                 trading_date__gt=source.revision.day.trading_date).exists():
+        return f' More than one meter replacement was recorded since the last reading. The owner must date the one now in use {day}, the first recorded day after it.'
+    return ''
+
+
 def reject_backwards_meters(readings):
     """A nozzle meter only counts up, so a lower closing is a misreading or another meter (R09)."""
     found = []
@@ -43,7 +53,7 @@ def reject_backwards_meters(readings):
             found.append({'reading': row.id, 'nozzle': row.nozzle_id, 'pump': row.nozzle.pump_id,
                           'opening': str(row.opening), 'closing': str(row.closing),
                           'message': f'Pump {pump}, nozzle {nozzle}: the closing meter reading {row.closing:,.2f} is lower than the opening reading '
-                                     f'{row.opening:,.2f}. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.'})
+                                     f'{row.opening:,.2f}. Check the reading. If the opening is wrong or the meter was replaced, tell the owner.{misdated_replacement(row)}'})
     if found:
         raise MeterBelowOpening(found)
 
@@ -78,6 +88,7 @@ def reject_contradictions(revision):
 def missing_answers(revision):
     missing = []
     if revision.stage == 'operational':
+        missing += impossible_fuel(revision)
         for row in revision.movements.filter(kind__in=REASON_REQUIRED, quantity__gt=0).order_by('id'):
             if not row.description.strip():
                 what = 'why this fuel was returned' if row.kind == 'return' else 'what this fuel was used for'
@@ -104,6 +115,33 @@ def missing_answers(revision):
         missing.append({'code': 'deliveries' if category == 'deliveries' else 'category', 'category': category,
                         'fact': None, 'message': f'Enter the {NAMES[category]}, or confirm there were none.'})
     return missing
+
+
+def impossible_fuel(revision):
+    """Entries that cannot be right as written, or cannot be placed. A doubtful tank reading is never one of them."""
+    found, metered, pumped = [], {}, {}
+    def refuse(code, category, message, **row):
+        found.append({'code': code, 'category': category, 'fact': None, **row, 'message': message})
+    for row in revision.movements.filter(quantity__gt=0).select_related('tank').order_by('id'):
+        if row.kind == 'return' and not row.through_nozzle:
+            refuse('return_nozzle', 'movements', 'Say that this fuel came through a pump nozzle, or remove it if it was not pumped.', movement=row.pk)
+        elif row.through_nozzle:
+            metered.setdefault(row.tank_id, []).append(row)
+    for row in revision.deliveries.order_by('id'):
+        if row.delivery_date != revision.day.trading_date:
+            refuse('delivery_date', 'deliveries', f'This delivery is dated {row.delivery_date}, not {revision.day.trading_date}. Correct the date, or record it on its own day.', delivery=row.pk)
+    for row in revision.readings.filter(nozzle__isnull=False).select_related('mapping'):
+        if row.mapping_id:
+            pumped.setdefault(row.mapping.tank_id, []).append(row.closing - row.opening if row.opening is not None else None)
+    for tank, rows in metered.items():
+        moved = pumped.get(tank, [])
+        if None in moved: continue
+        claimed, moved = sum(row.quantity for row in rows), sum(moved)
+        if claimed > moved:
+            largest = max(rows, key=lambda row: (row.quantity, row.pk))
+            refuse('movement_exceeds_meter', 'movements', f'{largest.tank.label}: {claimed:,.2f} L was entered as returned or used through the nozzles, '
+                   f'but they pumped only {moved:,.2f} L. Check the litres and the nozzle readings.', movement=largest.pk, tank=tank)
+    return found
 
 
 def unanswered_categories(revision):

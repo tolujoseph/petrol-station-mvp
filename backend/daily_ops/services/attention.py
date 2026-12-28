@@ -10,7 +10,7 @@ from ..models import (BankDeposit, FinancialCorrectionReview, Nozzle, Operationa
                       StageRevision, Tank)
 from .financial import station_finding
 from .physical import is_outdated, raw_basis_applies
-from .price_history import manager_price_changes
+from .price_history import carried_price_cuts, manager_price_changes
 from .recalculation_obligations import explain
 from .stage_deadlines import LAGOS
 from .submission_answers import NAMES, REASON_REQUIRED
@@ -40,7 +40,8 @@ def load_context(station, start, end):
     context = {'tanks': dict(Tank.objects.filter(station=station).values_list('id', 'label')),
                'alerts': defaultdict(dict), 'obligations': {}, 'reviews': defaultdict(list),
                'proposals': defaultdict(list), 'deposits': defaultdict(list),
-               'manager_prices': manager_price_changes(station, start, end), 'movements': defaultdict(list), 'credit': defaultdict(dict),
+               'manager_prices': manager_price_changes(station, start, end), 'carried_prices': carried_price_cuts(station, start, end),
+               'movements': defaultdict(list), 'money': defaultdict(list),
                'nozzles': {row.id: (f'Pump {row.pump.label}, nozzle {row.label}', row.pump.product_type)
                            for row in Nozzle.objects.filter(pump__station=station).select_related('pump')}}
     dates = (start, end)
@@ -60,12 +61,9 @@ def load_context(station, start, end):
     official = {'revision__day__station': station, 'revision__day__trading_date__range': dates, 'revision__status': 'submitted'}
     for row in StageMovement.objects.filter(quantity__gt=0, **official).select_related('tank').order_by('id'):
         context['movements'][row.revision_id].append(row)
-    for row in StageFinancialFact.objects.filter(classification='credit_sales', financial_effect='included', amount__gt=0,
+    for row in StageFinancialFact.objects.filter(classification__in=('credit_sales', 'repayment', 'expense'), financial_effect='included', amount__gt=0,
                                                  **official).select_related('field_version').order_by('id'):
-        name = row.field_version.name if row.field_version_id else ' '.join(row.recipient.split())
-        # The same customer typed with different capitals is one customer.
-        entry = context['credit'][row.revision_id].setdefault(name.casefold(), [name or 'No customer named', Decimal('0')])
-        entry[1] += row.amount
+        context['money'][row.revision_id].append(row)
     return context
 
 
@@ -134,8 +132,9 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
         for gap in (result.payload.get('incomplete', []) if result else []):
             if gap['code'] == 'blank_line': continue
             amount = gap.get('amount')
+            hidden = hidden_shortage(result.payload, gap['code']) if not product else ''
             subject = gap.get('category') if gap['code'] == 'category' else gap['code']
-            add('incomplete_answer', 'medium', gap['message'] + (f' Amount: {naira(amount)}.' if amount is not None else ''),
+            add('incomplete_answer', 'high' if hidden else 'medium', gap['message'] + (f' Amount: {naira(amount)}.' if amount is not None else '') + hidden,
                 ('incomplete', subject), amount=amount, answer=gap['code'], category=gap.get('category'))
 
     if physical:
@@ -173,13 +172,61 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
     for row in context['movements'].get(revisions['operational'].id if revisions.get('operational') else None, []):
         if not product or row.tank.product_type == product:
             fuel_movement(add, row, prices.get(row.tank.product_type))
-    credit = context['credit'].get(revisions['financial'].id if revisions.get('financial') else None)
-    if credit and not product:
-        customers = [{'name': name, 'amount': str(amount)} for name, amount in credit.values()]
-        total = sum((amount for _, amount in credit.values()), Decimal('0'))
-        add('new_credit', 'low', f'New credit given: {naira(total)}. ' + ', '.join(f"{row['name']} {naira(row['amount'])}" for row in customers) + '.',
-            amount=str(total), customers=customers)
+    for change in context['carried_prices'].get(day, []):
+        if any(revisions.values()) and (not product or change['product'] == product):
+            carried_price(add, change)
+    if revisions.get('financial') and not product:
+        recorded_money(add, context['money'].get(revisions['financial'].id, []))
     return sorted(items, key=lambda item: SEVERITIES.index(item['severity']))
+
+
+def hidden_shortage(payload, code):
+    """Said when an uncertain amount is all that stands between the owner and a shortage."""
+    cash, station = payload.get('cash', {}), payload.get('station', {})
+    text = ''
+    if code in ('unresolved', 'payment_method') and cash.get('cash_shortage_before_uncertain') is not None:
+        text += f" Without the uncertain amounts, counted cash would be {naira(cash['cash_shortage_before_uncertain'])} less than expected."
+    if code == 'unresolved' and station.get('pump_net_shortage_before_uncertain') is not None:
+        text += f" Without them, recorded sales would be {naira(station['pump_net_shortage_before_uncertain'])} less than the pumps show, net of all fuels."
+    return text
+
+
+def recorded_money(add, rows):
+    """Credit, repayments and expenses as recorded, so the owner can compare them. Nothing here is a finding."""
+    def by_name(kind, unnamed):
+        found = {}
+        for row in rows:
+            if row.classification != kind: continue
+            name = row.field_version.name if row.field_version_id else ' '.join(row.recipient.split())
+            # The same customer typed with different capitals is one customer.
+            entry = found.setdefault(name.casefold(), {'name': name or unnamed, 'amount': Decimal('0')})
+            entry['amount'] += row.amount
+        return [{'name': entry['name'], 'amount': str(entry['amount'])} for entry in found.values()], sum((entry['amount'] for entry in found.values()), Decimal('0'))
+    def listed(items, key): return ', '.join(f'{item[key]} {naira(item["amount"])}' for item in items)
+    customers, total = by_name('credit_sales', 'No customer named')
+    if customers:
+        add('new_credit', 'low', f'New credit given: {naira(total)}. {listed(customers, "name")}.', amount=str(total), customers=customers)
+    customers, total = by_name('repayment', 'No customer named')
+    if customers:
+        add('repayment', 'low', f'Old credit paid back: {naira(total)}. {listed(customers, "name")}. This is not included in the cash expected. '
+            'It may have been paid in cash or by transfer, so compare it with the cash count.', amount=str(total), customers=customers)
+    spent = [row for row in rows if row.classification == 'expense']
+    if spent:
+        items = [{'description': ', '.join(dict.fromkeys(text for text in (row.field_version.name if row.field_version_id else '', ' '.join(row.description.split()),
+                                                                           ' '.join(row.recipient.split())) if text)) or 'No description',
+                  'amount': str(row.amount), 'payment_method': row.payment_method.strip().lower() or 'unknown'} for row in spent]
+        total = sum((row.amount for row in spent), Decimal('0'))
+        cash = sum((Decimal(item['amount']) for item in items if item['payment_method'] == 'cash'), Decimal('0'))
+        add('expenses', 'low', f'Expenses recorded: {naira(total)}, of which {naira(cash)} was paid in cash. {listed(items, "description")}.',
+            amount=str(total), cash_amount=str(cash), expenses=items)
+
+
+def carried_price(add, change):
+    since = change['since']
+    add('price_set_by_manager', 'low', f"The {FUELS.get(change['product'], change['product'])} selling price is still {naira(change['new_price'])}, set by "
+        f"{change['changed_by_name']} from {since.day} {since:%B %Y} in place of {naira(change['old_price'])}. An owner has not set or reviewed a price since.",
+        product=change['product'], old_price=str(change['old_price']), new_price=str(change['new_price']), changed_by=change['changed_by'],
+        changed_at=change['changed_at'].astimezone(LAGOS).isoformat(), since=since.isoformat())
 
 
 MOVEMENT_USES = {'return': 'returned to the tank', 'other': 'used for another purpose', 'generator': 'used by the generator',
@@ -210,17 +257,30 @@ def blank_line_findings(add, payload):
     for gap in gaps:
         if gap['code'] != 'blank_line' or gap['category'] in unanswered: continue
         if gap['category'] in GROUPED_LINES:
-            grouped[gap['category']].append(gap['field_name'])
+            grouped[(gap['category'], bool(gap.get('added_later')))].append(gap['field_name'])
         else:
             add('blank_line', 'medium', gap['message'], category=gap['category'], lines=[gap['field_name']])
-    for category, names in grouped.items():
-        add('blank_line', 'low', f"Left blank under {NAMES[category]}: {', '.join(names)}.", category=category, lines=names)
+    for (category, added_later), names in grouped.items():
+        message = (f"Not filled in under {NAMES[category]}: {', '.join(names)}. Added after the record was started." if added_later
+                   else f"Left blank under {NAMES[category]}: {', '.join(names)}.")
+        add('blank_line', 'low', message, category=category, lines=names)
 
 
 def fuel_findings(add, payload, tanks, product):
     for tank in payload.get('tank_groups', []):
         if product and tank.get('product') != product: continue
-        if tank.get('tank_movement') is not None and (rise := Decimal(tank['tank_movement'])) < 0:
+        name = tanks.get(tank['tank'], f"Tank {tank['tank']}")
+        for item in tank.get('movements_exceeding_fuel', []):
+            add('movement_exceeds_fuel', 'high', f"{name}: {litres(item['claimed'])} was entered as fuel "
+                + (f"returned or used through the nozzles, but they pumped only {litres(item['moved'])}." if item['basis'] == 'meter'
+                   else f"used but not sold, but only {litres(item['moved'])} left the tank.") + ' The entry is larger than the fuel that moved. Please check it.',
+                ('stock_movement', str(tank['tank'])), litres=str(item['claimed']), moved_litres=str(item['moved']), product=tank.get('product'), tank=tank['tank'])
+        if tank.get('raw_shortage_at_least_exceeds_tolerance'):
+            add('fuel_shortage', 'high', f"{name}: at least {litres(tank['raw_shortage_at_least'])} left the tank and is not explained by pump sales, "
+                'even if every recorded use and doubtful entry is believed.', ('raw_physical', str(tank['tank'])),
+                litres=str(Decimal(tank['raw_shortage_at_least'])), product=tank.get('product'), tank=tank['tank'], at_least=True)
+        moved = tank.get('tank_movement') if tank.get('tank_movement') is not None else tank.get('tank_movement_at_most')
+        if moved is not None and (rise := Decimal(moved)) < 0:
             add('tank_rise', 'high', f"{tanks.get(tank['tank'], 'Tank')}: the tank ended the day with {litres(rise)} more than its opening fuel and recorded "
                 'deliveries allow. A delivery may be missing or a reading may be wrong. Please check.',
                 ('stock_movement', str(tank['tank'])), litres=str(abs(rise)), product=tank.get('product'), tank=tank['tank'])
@@ -239,6 +299,10 @@ def fuel_findings(add, payload, tanks, product):
                    else f'{label}: the pumps recorded {litres(value)} more for sale than left the tank for sale.')
         add('fuel_shortage' if short else 'fuel_excess', 'high' if short else 'medium', message, ('raw_physical', str(tank['tank'])),
             litres=str(abs(value)), product=tank.get('product'), tank=tank['tank'])
+    for item in payload.get('movements_on_unused_tanks', []):
+        if product and item['product'] != product: continue
+        add('movement_exceeds_fuel', 'high', f"{tanks.get(item['tank'], 'Tank')}: {litres(item['claimed'])} was entered as fuel not sold, but this tank was not in use that day. "
+            'Please check it.', ('stock_movement', str(item['tank'])), litres=str(item['claimed']), moved_litres='0', product=item['product'], tank=item['tank'])
     products = {tank.get('tank'): tank.get('product') for tank in payload.get('tank_groups', [])}
     for item in payload.get('deliveries', []):
         fuel = products.get(item.get('tank'))
@@ -271,10 +335,13 @@ def money_findings(add, payload, product):
     bounded = sum((Decimal(row['pump_shortage_at_least']) for row in least), Decimal('0'))
     whole = (f" Whole station, net of all fuels: {naira(net)} {'less' if Decimal(net) > 0 else 'more'} than the pumps show."
              if not product and net is not None and Decimal(net) and Decimal(net) != bounded else '')
+    net_least = payload.get('station', {}).get('pump_net_shortage_at_least')
+    if not product and net is None and net_least is not None and Decimal(net_least) > bounded:
+        whole = f' Whole station, net of all fuels: at least {naira(net_least)} less than the pumps show.'
     for index, row in enumerate(row for row in least if not product or row['product'] == product):
         value, fuel = row['pump_shortage_at_least'], FUELS.get(row['product'], row['product'])
-        add('sales_shortfall', 'high', f'Recorded sales of {fuel} are at least {naira(value)} less than the pumps show, even if every sale '
-            f"that could be {fuel} is counted.{whole if not index else ''}",
+        add('sales_shortfall', 'high', f'Recorded sales of {fuel} are at least {naira(value)} less than the pumps show, '
+            f"even if every uncertain entry is believed.{whole if not index else ''}",
             ('pump_financial', row['product']), amount=str(Decimal(value)), product=row['product'], at_least=True)
     if product: return
     if found := station_finding(payload):
@@ -290,19 +357,20 @@ def money_findings(add, payload, product):
     cash = payload.get('cash', {})
     expected, difference = cash.get('expected_remaining_cash'), cash.get('cash_discrepancy')
     if expected is not None and Decimal(expected) < 0:
-        add('negative_expected_cash', 'medium', f'Cash expenses are {naira(expected)} more than the cash sales recorded. Check where that cash came from.',
+        add('negative_expected_cash', 'high', f'Cash expenses are {naira(expected)} more than the cash sales recorded. Check where that cash came from.',
             ('cash', ''), amount=str(abs(Decimal(expected))))
+    others = cash.get('other_cash_movements') or {}
+    moved = [name if amount is None else f'{name} {naira(amount)}'
+             for key, name in (('repayment', 'credit repayments'), ('deposit', 'deposits'), ('owner_drawing', 'owner drawings'), ('imprest', 'imprest'))
+             if key in others and ((amount := others[key]) is None or Decimal(amount))]
+    note = f" Not counted in this figure: {', '.join(moved)}." if moved else ''
     if difference is None and cash.get('cash_shortage_at_least') is not None:
         value = cash['cash_shortage_at_least']
-        add('cash_shortfall', 'high', f'Counted cash is at least {naira(value)} less than expected, even if every uncertain amount was paid out in cash.',
+        add('cash_shortfall', 'high', f'Counted cash is at least {naira(value)} less than expected, even if every uncertain amount was paid out in cash.{note}',
             ('cash', ''), amount=str(Decimal(value)), at_least=True)
     if difference is not None and Decimal(difference):
         value = Decimal(difference)
         short = value > 0
-        moved = [f'{name} {naira(amount)}' for key, name in (('repayment', 'credit repayments'), ('deposit', 'deposits'),
-                                                             ('owner_drawing', 'owner drawings'), ('imprest', 'imprest'))
-                 if (amount := cash.get('other_cash_movements', {}).get(key)) and Decimal(amount)]
-        note = f" Not counted in this figure: {', '.join(moved)}." if moved else ''
         add('cash_shortfall' if short else 'cash_excess', 'high' if short else 'medium',
             f"Counted cash is {naira(value)} {'less' if short else 'more'} than expected ({naira(cash['actual_remaining_cash'])} counted, "
             f"{'-' if Decimal(expected) < 0 else ''}{naira(expected)} expected).{note}", ('cash', ''), amount=str(abs(value)))

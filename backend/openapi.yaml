@@ -394,10 +394,12 @@ components:
             type: object
             required: [code, category, fact, message]
             properties:
-              code: {type: string, enum: [product, payment_method, customer, description, movement_reason, deliveries, category]}
+              code: {type: string, enum: [product, payment_method, customer, description, movement_reason, return_nozzle, delivery_date, movement_exceeds_meter, deliveries, category]}
               category: {type: string}
               fact: {type: [integer, 'null']}
-              movement: {type: integer, description: Movement row; only with movement_reason.}
+              movement: {type: integer, description: Movement row, for movement codes.}
+              delivery: {type: integer, description: Delivery row; only with delivery_date.}
+              tank: {type: integer, description: Only with movement_exceeds_meter.}
               message: {type: string}
     Attention:
       type: object
@@ -406,7 +408,7 @@ components:
         code:
           type: string
           enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
-                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, tank_rise, fuel_movement, new_credit, delivery_shortage,
+                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
                  delivery_excess, delivery_date, sales_shortfall, sales_excess, negative_expected_cash,
                  cash_shortfall, cash_excess, price_change, price_set_by_manager, correction_waiting, records_incomplete]
         severity: {type: string, enum: [high, medium, low]}
@@ -432,6 +434,18 @@ components:
             properties:
               name: {type: string}
               amount: {type: string}
+        cash_amount: {type: string}
+        expenses:
+          type: array
+          items:
+            type: object
+            required: [description, amount, payment_method]
+            properties:
+              description: {type: string}
+              amount: {type: string}
+              payment_method: {type: string}
+        moved_litres: {type: string}
+        since: {type: string, format: date}
         pump_revenue_at_old_price: {type: string}
         pump_revenue_at_new_price: {type: string}
         lines: {type: array, items: {type: string}, description: Names of the blank lines.}

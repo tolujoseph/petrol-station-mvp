@@ -11,7 +11,7 @@ from django.http import Http404
 from daily_ops.models import Station, User
 from daily_ops.services.access import can_access_station
 from daily_ops.services.month_closure import closed_months
-from daily_ops.services.processing import outdated_days, preview_replacement, process_outstanding, replace_outdated
+from daily_ops.services.processing import calculation_failed, outdated_days, preview_replacement, process_outstanding, replace_outdated
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +44,8 @@ class Command(BaseCommand):
             raise CommandError('The owner no longer has access to this station.') from exc
         for row in results:
             self.stdout.write(f"{row['trading_date']}: physical {row['physical']['status']}, financial {row['financial']['status']}")
-        self.stdout.write(f'Calculated {len(results)} day(s); {len(remaining)} still pending or failed.')
-        failed = [str(row['trading_date']) for row in results if 'failed' in (row['physical']['status'], row['financial']['status'])]
+        self.stdout.write(f'Calculated {len(results) - sum(map(calculation_failed, results))} day(s); {len(remaining)} still pending or failed.')
+        failed = [str(row['trading_date']) for row in results if calculation_failed(row)]
         if failed:
             raise CommandError('Calculation failed for: ' + ', '.join(failed))
 
@@ -53,8 +53,9 @@ class Command(BaseCommand):
         days, closed = outdated_days(site), closed_months(site)
         skipped = [day for day in days if day.replace(day=1) in closed]
         ready = [day for day in days if day not in skipped]
-        failed = []
-        for day in ready[:limit]:
+        failed, done = [], 0
+        for day in ready:
+            if done == limit: break
             try:
                 changes = '; '.join(f'{name}: {old} -> {new}' for name, old, new in preview_replacement(site, day))
                 if apply:
@@ -65,10 +66,10 @@ class Command(BaseCommand):
                 logger.exception('Replacing the outdated result failed for station %s date %s', site.pk, day)
                 failed.append(str(day))
                 continue
+            done += 1
             self.stdout.write(f"{day}: {'replaced' if apply else 'would replace'}; {changes}")
         for day in skipped:
             self.stdout.write(f'{day}: not changed; the accounting month is closed.')
-        done = len(ready[:limit]) - len(failed)
         self.stdout.write(f"{'Replaced' if apply else 'Would replace'} {done} day(s); {len(ready) - (done if apply else 0)} open and {len(skipped)} closed day(s) are outdated.")
         if failed:
             raise CommandError('The earlier results were kept because calculation failed for: ' + ', '.join(failed))

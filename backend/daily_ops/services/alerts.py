@@ -54,10 +54,18 @@ def detected_conditions(station, day):
             evaluated.add('raw_physical')
         for tank in tanks:
             subject=tank.get('tank')
+            if tank.get('tank_movement_at_most') is not None: evaluated.add(('stock_movement',str(subject)))
+            if tank.get('raw_shortage_at_least') is not None: evaluated.add(('raw_physical',str(subject)))
+            if tank.get('raw_shortage_at_least_exceeds_tolerance'):
+                add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference='-'+tank['raw_shortage_at_least'],at_least=True,
+                    basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
             if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
             if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
-            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])): add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'))
+            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])) or tank.get('movements_exceeding_fuel') or (tank.get('tank_movement_at_most') or '').startswith('-'):
+                add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'),exceeding=tank.get('movements_exceeding_fuel',[]))
             if tank.get('low_stock') is True: add('low_inventory',subject,result_id=physical.id,tank=subject,product=tank.get('product'),closing=tank.get('closing'),threshold=tank.get('low_stock_threshold'))
+        for item in payload.get('movements_on_unused_tanks',[]):
+            add('stock_movement',item['tank'],result_id=physical.id,tank=item['tank'],product=item['product'],exceeding=[item])
         for nozzle in payload.get('nozzles',[]):
             if any('negative' in str(reason).lower() for reason in nozzle.get('reasons',[])):
                 add('stock_movement',f"nozzle:{nozzle.get('nozzle')}",result_id=physical.id,nozzle=nozzle.get('nozzle'))
@@ -80,7 +88,7 @@ def detected_conditions(station, day):
                 evaluated.update({(kind,p['product']),(kind,'station')})
                 if p.get('pump_shortage_at_least_exceeds_tolerance'):
                     add(kind,p['product'],result_id=financial.id,product=p['product'],difference=p['pump_shortage_at_least'],at_least=True,
-                        tolerance=p.get('financial_tolerance'),station_net=net)
+                        tolerance=p.get('financial_tolerance'),station_net=net,station_net_at_least=figures.get('pump_net_shortage_at_least'))
             if compared:
                 evaluated.update((kind,p['product']) for p in compared)
                 evaluated.add((kind,'station'))

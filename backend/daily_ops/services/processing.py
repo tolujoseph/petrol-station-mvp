@@ -66,19 +66,28 @@ def outstanding_dates(station, *, after=None, start=None):
     return rows.order_by('trading_date').values_list('trading_date', flat=True).distinct()
 
 
+def calculation_failed(row):
+    return 'failed' in (row['physical']['status'], row['financial']['status'])
+
+
 def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOLLOWING_DAYS, owner_only=False, publishing=False):
-    """Work through outstanding days in date order, each at most once, up to `limit`."""
-    first, results = after, []
-    closed = closed_months(station)
-    while len(results) < limit:
-        day = next((value for value in outstanding_dates(station, start=start, after=after).iterator()
-                    if value.replace(day=1) not in closed), None)
-        if day is None:
+    """Calculate up to `limit` outstanding days, each tried at most once.
+
+    Days go in date order with those that failed before last, and a failure does not use
+    up the limit, so a day that keeps failing never holds back a healthy one. Attempts
+    stop at three times the limit in case everything is failing.
+    """
+    results, tried, closed = [], set(), closed_months(station)
+    while len(tried) < limit * 3 and sum(not calculation_failed(row) for row in results) < limit:
+        failed = set(RecalculationObligation.objects.filter(station=station, status='failed').values_list('trading_date', flat=True))
+        ready = [day for day in outstanding_dates(station, start=start, after=after) if day not in tried and day.replace(day=1) not in closed]
+        if not ready:
             break
+        day = min(ready, key=lambda value: (value in failed, value))
+        tried.add(day)
         results.append({'trading_date': day, **process_day(station, day, actor, owner_only=owner_only, publishing=publishing)})
-        after = day
     # Includes anything skipped for a closed month and anything that failed again.
-    return results, list(outstanding_dates(station, start=start, after=first))
+    return sorted(results, key=lambda row: row['trading_date']), list(outstanding_dates(station, start=start, after=after))
 
 
 def outdated_days(station):
@@ -92,10 +101,14 @@ def outdated_days(station):
 
 def key_figures(physical, financial):
     """The headline figures of one day's payloads, for comparing saved with new."""
-    figures = {f"tank {tank['tank']}": tank.get('raw_difference') for tank in (physical or {}).get('tank_groups', [])}
-    figures.update({f"{row['product']} sales": row.get('pump_shortage') for row in (financial or {}).get('products', [])})
+    figures = {}
+    def show(name, row, exact, least):
+        figures[name], figures[f'{name} short by at least'] = row.get(exact), row.get(least)
+    for tank in (physical or {}).get('tank_groups', []): show(f"tank {tank['tank']}", tank, 'raw_difference', 'raw_shortage_at_least')
     if financial:
-        figures['cash'] = financial.get('cash', {}).get('cash_discrepancy')
+        for row in financial.get('products', []): show(f"{row['product']} sales", row, 'pump_shortage', 'pump_shortage_at_least')
+        show('station sales, net', financial.get('station', {}), 'pump_net_discrepancy', 'pump_net_shortage_at_least')
+        show('cash', financial.get('cash', {}), 'cash_discrepancy', 'cash_shortage_at_least')
     return figures
 
 
@@ -107,7 +120,8 @@ def preview_replacement(station, day):
     physical = PhysicalCalculation(station=station, trading_date=day, revision=op, payload=calculate(op)) if op else None
     old = key_figures(*(row.payload if row else None for row in saved))
     new = key_figures(physical.payload if physical else None, calculate_financial(station, day, op, fin, physical))
-    return [(name, old.get(name), value) for name, value in new.items()]
+    return [(name, old.get(name), value) for name, value in new.items()
+            if 'at least' not in name or value is not None or old.get(name) is not None]
 
 
 @transaction.atomic
@@ -128,7 +142,7 @@ def replace_outdated(station, day, actor):
 def process_following(station, day, actor, *, publishing=False):
     """Later days whose results depended on this one; repeat to continue past the limit."""
     done, remaining = process_outstanding(station, actor, after=day, limit=MAX_FOLLOWING_DAYS, publishing=publishing)
-    return {'calculated': [row['trading_date'] for row in done], 'pending': remaining}
+    return {'calculated': [row['trading_date'] for row in done if not calculation_failed(row)], 'pending': remaining}
 
 
 def process_from(station, day, actor, *, publishing=False):

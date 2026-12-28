@@ -5,7 +5,7 @@ later change stays visible however often the day is recalculated.
 """
 from datetime import timedelta
 from django.db.models.functions import Coalesce
-from ..models import ProductPrice, ProductSettings, StageRevision
+from ..models import OperationalAlert, ProductPrice, ProductSettings, StageRevision
 
 
 def first_financial_submission(station, day):
@@ -74,6 +74,39 @@ def manager_price_changes(station, start, end):
         if old != new:
             found.setdefault(day, []).append({'product': row.product_type, 'old_price': old, 'new_price': new, 'changed_by': row.created_by_id,
                                               'changed_by_name': person(row.created_by), 'changed_at': row.created_at, 'submitted': bool(moment)})
+    return found
+
+
+def carried_price_cuts(station, start, end):
+    """Per day, a manager's lower selling price still applying from an earlier date.
+
+    It ends once an owner sets a price or reviews that change. The comparison is with the
+    last price a manager did not set, so several small cuts count as one.
+    """
+    found, reviewed = {}, set()
+    for alert in OperationalAlert.objects.filter(station=station, kind='price_change').exclude(review_status='unreviewed'):
+        reviewed.add(alert.details.get('price_id'))
+    by_product = {}
+    for row in ProductPrice.objects.filter(station=station, kind='selling', effective_from__lte=end).select_related('created_by'):
+        by_product.setdefault(row.product_type, []).append((row.effective_from, 1, row.id, row, row.amount))
+    if not any(row.created_by and row.created_by.role == 'manager' for rows in by_product.values() for *_, row, _ in rows):
+        return found
+    for row in ProductSettings.objects.filter(station=station, effective_from__lte=end):
+        if row.selling_price >= 0:
+            by_product.setdefault(row.product_type, []).append((row.effective_from, 0, row.id, None, row.selling_price))
+    for product, rows in by_product.items():
+        rows.sort(key=lambda item: item[:3])
+        for offset in range((end - start).days + 1):
+            day, baseline, applied = start + timedelta(days=offset), None, None
+            for effective, _, _, row, amount in rows:
+                if effective > day: break
+                managed = bool(row and row.created_by and row.created_by.role == 'manager')
+                applied = row if managed else None
+                if not managed: baseline = amount
+                elif row.id in reviewed: baseline, applied = amount, None
+            if applied and applied.effective_from < day and baseline is not None and applied.amount < baseline:
+                found.setdefault(day, []).append({'product': product, 'old_price': baseline, 'new_price': applied.amount, 'since': applied.effective_from,
+                                                  'changed_by': applied.created_by_id, 'changed_by_name': person(applied.created_by), 'changed_at': applied.created_at})
     return found
 
 

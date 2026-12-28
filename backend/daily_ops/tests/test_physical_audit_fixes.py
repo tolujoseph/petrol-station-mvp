@@ -173,7 +173,8 @@ class PhysicalAuditFixTests(TestCase):
         self.assertIsNone(group['delivered']); self.assertIsNone(group['tank_movement'])
         self.assertIsNone(group['sales_related_tank_volume'])
         self.assertEqual(len(group['reasons']), 1)
-        self.assertIsNone(result['products'][0]['chargeable_pump_volume'])
+        # The nozzle readings are valid, so the pump litres do not depend on the delivery.
+        self.assertEqual(Decimal(result['products'][0]['chargeable_pump_volume']), Decimal('104.25'))
         self.assertFalse(self.client.get('/api/station/inventory/').data['movement_totals_complete'])
         self.assertTrue(StageDelivery.objects.filter(pk=delivery.pk).exists())
 
@@ -198,7 +199,9 @@ class DeliveryCorrectionAuditTests(TestCase):
         from django.core.files.uploadedfile import SimpleUploadedFile
         evidence = self.api.post(f'/api/stage-revisions/{rev["id"]}/evidence/', {'delivery':str(rev['deliveries'][0]['id']), 'idempotency_key':str(uuid.uuid4()), 'image':SimpleUploadedFile('invoice.pdf', b'%PDF-1.4 invoice', content_type='application/pdf')}, format='multipart')
         self.assertEqual(evidence.status_code, 201)
-        original = self.submit(rev)
+        # A record accepted before misdated deliveries were refused at submission.
+        with patch('daily_ops.services.submission_answers.impossible_fuel', return_value=[]):
+            original = self.submit(rev)
         url = '/api/trading-days/2026-02-01/physical/'
         first = self.api.post(url); self.assertEqual(first.data['status'], 'incomplete')
         from daily_ops.models import TradingDay, StageRevision

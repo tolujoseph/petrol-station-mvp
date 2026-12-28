@@ -11,7 +11,7 @@ from django.db import transaction
 from django.test import TestCase
 from django.utils import timezone
 from daily_ops.models import (AccountingMonthEvent, FinancialCalculation, FinancialFieldVersion, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
-                              ProductSettings, RecalculationObligation, Station)
+                              ProductSettings, RecalculationObligation, StageMovement, Station)
 from daily_ops.services.alerts import refresh_day
 from daily_ops.tests.petrol_station import DAY, PetrolStation
 
@@ -114,8 +114,8 @@ class KnownStationTests(FigureCase):
         self.assertEqual([item['severity'] for item in attention],
                          sorted((item['severity'] for item in attention), key=['high', 'medium', 'low'].index))
         found = {item['code']: item for item in attention}
-        self.assertEqual(set(found), {'fuel_shortage', 'delivery_shortage', 'sales_shortfall', 'cash_shortfall', 'fuel_movement'})
-        self.assertNotIn('alert_id', found.pop('fuel_movement'))
+        self.assertEqual(set(found), {'fuel_shortage', 'delivery_shortage', 'sales_shortfall', 'cash_shortfall', 'fuel_movement', 'expenses'})
+        for code in ('fuel_movement', 'expenses'): self.assertNotIn('alert_id', found.pop(code))
         self.money_is(found['fuel_shortage']['litres'], '150')
         self.assertEqual(found['fuel_shortage']['message'], 'T: 150 L left the tank and is not explained by pump sales or recorded own use.')
         self.assertEqual(found['fuel_shortage']['tank'], self.tank.id)
@@ -389,13 +389,23 @@ class RawDifferenceTests(FigureCase):
         self.money_is(result['station_totals']['raw_shortages'], '150')
         self.assertIn(('raw_physical', str(self.tank.id)), self.alerts())
 
-    def test_unavailable_when_a_side_cannot_be_established(self):
-        for name, closing, pump, moves in (('return not tied to a pump', '5100', '1000', [('return', '100', False)]),
-                                           ('return above the meter', '5000', '50', [('return', '100', True)]),
-                                           ('own use above depletion', '5950', '100', [('generator', '80', False)])):
+    def test_a_side_that_cannot_be_established_leaves_what_is_still_certain(self):
+        # The entry is added to a saved record. Litres certainly missing; litres certainly for sale; claimed against moved.
+        for name, closing, pump, move, short, sold, exceeding in (
+                ('return not tied to a pump', '5100', '1000', ('return', '100', False), None, '900', []),
+                ('return above the meter', '5000', '50', ('return', '100', True), '950', '0', [('meter', '100.00', '50.00')]),
+                ('own use above depletion', '5950', '100', ('generator', '80', False), None, '100', [('tank', '80.00', '50.00')])):
             with self.subTest(name), transaction.atomic():
-                tank = self.tank_day(closing, pump, moves)['tank_groups'][0]
-                self.assertIsNone(tank['raw_difference']); self.assertIsNone(tank['raw_within_tolerance'])
+                self.tank_day(closing, pump)
+                StageMovement.objects.create(revision=self.official(stage='operational'), tank=self.tank, kind=move[0], quantity=move[1], through_nozzle=move[2])
+                for model in (FinancialCalculation, PhysicalCalculation): model.objects.all().delete()
+                result = self.api.post(f'/api/trading-days/{DAY}/physical/').data
+                tank, product = result['tank_groups'][0], result['products'][0]
+                self.assertIsNone(tank['raw_difference'])
+                if short is None: self.assertIsNone(tank['raw_shortage_at_least'])
+                else: self.money_is(tank['raw_shortage_at_least'], short)
+                self.money_is(product['chargeable_pump_volume'] or product['chargeable_pump_volume_at_least'], sold)
+                self.assertEqual([(row['basis'], row['claimed'], row['moved']) for row in tank['movements_exceeding_fuel']], exceeding)
                 transaction.set_rollback(True)
 
 
@@ -558,7 +568,7 @@ class BlankLineTests(FigureCase):
         result = self.result()
         self.assertEqual(result['incomplete'], [{
             'code': 'blank_line', 'category': 'pos_sales', 'message': 'Zenith POS (POS sales) was left blank. Enter 0 if there was none.',
-            'amount': None, 'fact_ids': [], 'field_version': zenith.id, 'field_name': 'Zenith POS'}])
+            'amount': None, 'fact_ids': [], 'field_version': zenith.id, 'field_name': 'Zenith POS', 'added_later': False}])
         self.assertEqual((result['status'], result['reasons']), ('available', []))
         self.money_is(result['station']['accounted_revenue'], '90000'); self.money_is(result['products'][0]['pump_shortage'], '0')
         self.money_is(result['cash']['cash_discrepancy'], '0')

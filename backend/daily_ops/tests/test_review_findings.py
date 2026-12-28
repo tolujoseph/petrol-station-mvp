@@ -124,8 +124,8 @@ class MeterTests(ReviewCase):
         self.small(tank='900', sold='100')
         self.next_day('40', 400)
         self.as_owner()
-        # An ordinary opening does not outrank the previous closing.
-        self.opening(reason='New meter')
+        # An ordinary opening does not outrank the previous closing, so it is refused, not ignored.
+        self.opening(400, reason='New meter')
         self.as_manager(); draft = self.create(NEXT)
         self.assertEqual(self.api.post(f'/api/stage-revisions/{draft["id"]}/submit/', {'expected_version': draft['version']}, format='json').status_code, 400)
         self.opening(404, reason='New meter', meter_replaced=True)
@@ -176,7 +176,7 @@ class ManagerChoiceTests(ReviewCase):
     def test_return_needs_a_reason_and_is_listed_with_its_value(self):
         move = {'tank': self.tank.id, 'kind': 'return', 'quantity': '500', 'through_nozzle': True}
         self.openings(tank='1000', first='0', second='0')
-        rev = self.patch(self.create(), confirmed_none=['deliveries'], movements=[move, {**move, 'kind': 'other', 'description': ' '}, {**move, 'kind': 'generator'}, {**move, 'quantity': '0'}],
+        rev = self.patch(self.create(), confirmed_none=['deliveries'], movements=[{**move, 'quantity': '300'}, {**move, 'kind': 'other', 'quantity': '300', 'description': ' '}, {**move, 'kind': 'generator', 'quantity': '300'}, {**move, 'quantity': '0'}],
                          readings=[{'tank': self.tank.id, 'closing': '0'}, {'nozzle': self.nozzle.id, 'closing': '1000'}, {'nozzle': self.second.id, 'closing': '0'}])
         for row in rev['readings']: self.upload(rev, row['id'])
         self.assertEqual([{key: row[key] for key in ('code', 'category', 'fact', 'movement')} for row in self.send(rev, 400)['missing_answers']],

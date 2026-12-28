@@ -557,6 +557,9 @@ class SubmissionView(APIView):
                     raise ValidationError({'readings': 'All active nozzles and tanks require closing readings.'})
                 if any((r.nozzle_id is not None and r.nozzle_id not in required_nozzles) or (r.tank_id is not None and r.tank_id not in required_tanks) for r in rows):
                     raise ValidationError({'readings': 'A reading refers to equipment not active in the dated configuration.'})
+                for field in ('deliveries', 'movements'):
+                    if getattr(rev, field).exclude(tank_id__in=required_tanks).exists():
+                        raise ValidationError({field: 'Choose a tank that was in use on this trading date.'})
                 if station.operational_cutover:
                     if not required_nozzles or not required_tanks:
                         raise ValidationError({'equipment': 'Confirm the applicable nozzles and tanks before the pilot.'})
