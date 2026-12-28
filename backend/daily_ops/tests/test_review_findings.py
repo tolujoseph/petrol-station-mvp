@@ -396,9 +396,9 @@ class ProcessingReviewTests(ReviewCase):
         self.small(); self.cash_only('900000', '900000')
         rows = {}
         with connection.cursor() as cursor:
-            for model, added in ((StageRevision, 'confirmed_none'), (StageFinancialFact, 'product_unknown'), (VerifiedOpening, 'meter_replaced')):
+            for model, added in ((StageRevision, 'confirmed_none'), (StageFinancialFact, 'product_unknown'), (VerifiedOpening, 'meter_replaced'), (VerifiedOpening, 'withdrawal_reason')):
                 table = connection.ops.quote_name(model._meta.db_table)
                 columns = ', '.join(connection.ops.quote_name(field.column) for field in model._meta.concrete_fields if field.name not in ('id', added))
                 cursor.execute(f'INSERT INTO {table} ({columns}) SELECT {columns} FROM {table} ORDER BY id DESC LIMIT 1')
                 rows[added] = getattr(model.objects.latest('id'), added)
-        self.assertEqual(rows, {'confirmed_none': [], 'product_unknown': False, 'meter_replaced': False})
+        self.assertEqual(rows, {'confirmed_none': [], 'product_unknown': False, 'meter_replaced': False, 'withdrawal_reason': ''})

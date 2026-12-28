@@ -283,7 +283,11 @@ calendar date. Submissions after that instant are accepted and returned as late.
   names the largest movement. `delivery_date` (category `deliveries`) adds `delivery`, a row
   not dated on the trading date. Own use above the tank's depletion is accepted, because the
   tank reading may be the mistake, and is shown to the owner. A delivery or movement for a
-  tank not in use that day is refused with a `deliveries` or `movements` error. Missing cash sales or counted cash
+  tank not in use that day is refused with a `deliveries` or `movements` error telling the
+  manager to ask the owner to put the tank in use and to keep the entry. Publishing a proposal
+  does not refuse it; the owner sees it in `attention`. `movement_exceeds_meter` names the
+  tank to use when a pump now draws from another one, and is skipped while a pump of that
+  fuel has no tank mapping. Missing cash sales or counted cash
   keep their existing `financial_facts` error. A correction of an older record
   must be answered too. Publishing a proposal does not ask again, because a
   proposal cannot be edited; its gaps appear in `incomplete`.
@@ -317,7 +321,7 @@ calendar date. Submissions after that instant are accepted and returned as late.
   a correction that is only proposed. A calculation failure never undoes the
   submission. Repeating a submission calculates only what is still outstanding for that
   date and the later ones, so it continues past the 14-date limit. A date that fails
-does not use up the limit and is tried after healthy ones.
+  does not use up the limit and is tried after healthy ones, least recently tried first.
 * `GET /api/stage-revisions/42/`,
   `GET /api/trading-days/2026-02-01/operational/official/`, and
   `GET /api/trading-days/2026-02-01/operational/history/` provide raw facts,
@@ -347,7 +351,13 @@ the owner, time and reason and is never edited; the latest row for the date appl
 replacement dated on a day with no record opens the next recorded day. If several were
 recorded since the last reading, submission is refused until one is dated on that day.
 A replacement dated in the future is refused, and so is an ordinary opening that an
-earlier closing or a replaced meter would outrank. Litres pumped on the old meter that day
+earlier closing or a replaced meter would outrank. An owner takes a replacement back with
+`POST /api/station/openings/{id}/withdraw/` and a `reason`. Every version of the replacement
+for that nozzle and date is marked with `withdrawn_at`, `withdrawn_by` and
+`withdrawal_reason`, stays in `GET /api/station/openings/`, and no longer opens the nozzle,
+so the previous closing and any later correction of it apply again. The answer is the row
+with `recalculation` (`calculated`, `pending`). Repeating it changes nothing. An ordinary
+opening cannot be withdrawn (400), nor can anything in a closed month. Litres pumped on the old meter that day
 before the change are not measured and show as a tank difference. Legacy pump-level readings are never converted into nozzle
 readings. `calculation_status` on a stage stays `unavailable`: a stage holds facts
 only, and its results are read from the physical and financial routes below.
@@ -449,13 +459,16 @@ still identify stage financial calculations as unavailable until Milestone 4.
   `calculation_outdated` in `attention`, their raw totals are left out of period
   reports, and operators replace them as described in DEPLOYMENT.md.
   `chargeable_pump_volume` depends only on valid nozzle readings, so a doubtful tank
-  reading or delivery does not remove it. When returns or nozzles are in doubt, products
-  give `chargeable_pump_volume_at_least`. When `raw_difference` is null, a tank gives
+  reading or delivery does not remove it. When returns, own use or nozzles are in doubt, products
+  give `chargeable_pump_volume_at_least`, sometimes beside the exact figure. When `raw_difference` is null, a tank gives
   `raw_shortage_at_least` and `raw_shortage_at_least_exceeds_tolerance`: the shortage left
   if every recorded use is believed, doubtful deliveries never arrived and no fuel was
-  returned. Tanks are never netted. `movements_exceeding_fuel` lists `{basis, claimed, moved}`
+  returned. "What each least figure assumes" below lists its limits. Tanks are never netted. `movements_exceeding_fuel` lists `{basis, claimed, moved}`
   where `basis` is `meter` or `tank`, `movements_on_unused_tanks` lists movements on tanks
   not in use, and `tank_movement_at_most` counts deliveries of every date.
+  `deliveries_above_capacity` lists `{delivery, litres}`, each delivery has `product` and
+  `tank_in_use`, and `products[].pumped_above_stock` is `{claimed, moved}` when the meters
+  passed all the fuel the tanks can have held, calibration allowed for, or null.
   `payload_version` identifies the figures and checks a physical or financial result
   carries. A current result with another version, or none, is also `calculation_outdated`.
   `observed_calibration_rate` is `(chargeable pump / sales-related tank) - 1`;
@@ -618,10 +631,30 @@ favour: `products[].pump_shortage_at_least` (with
 unresolved lineage, `unresolved` facts and, for cash, expenses paid an unknown way.
 Each is null when the exact figure is known, when a needed answer is missing or when no
 shortage is certain. `products[].pump_revenue_at_least` is used where pump litres are in
-doubt. `station.pump_net_shortage_before_uncertain` and `cash.cash_shortage_before_uncertain`
+doubt and may be lower than `pump_revenue`. `station.pump_net_shortage_before_uncertain` and `cash.cash_shortage_before_uncertain`
 are set when nothing is certain but a shortage would appear without the uncertain amounts;
 the matching `incomplete_answer` is then high. One fuel's excess never reduces another's. A repayment or other
 cash movement with unresolved lineage is null in `cash.other_cash_movements`, not 0.
+
+### What each least figure assumes
+
+A least figure survives doubtful entries and records that contradict themselves. A wrong
+reading or answer that looks possible cannot be detected, so each figure assumes:
+
+* `raw_shortage_at_least`: the opening and closing tank readings, the nozzle readings, the
+  tank mapping, and the deliveries and own use recorded are right. There is none when the
+  opening, the closing or one delivery is above the tank's capacity; an unknown capacity
+  cannot be checked. "Through a nozzle" is believed unless returns and metered use pass the
+  meter; then all own use is also taken off the tank. Own use on a tank not in use counts
+  against every tank of that fuel.
+* `chargeable_pump_volume_at_least` and `pump_revenue_at_least`: the nozzle readings and
+  selling price are right, and own use not marked as metered was not metered. That last
+  answer is not believed when own use is more than left the tank. They are 0 when the
+  meters passed all the fuel the tanks can have held.
+* `pump_shortage_at_least` and `pump_net_shortage_at_least`: the same, and amounts recorded
+  with a known kind and fuel are right.
+* `cash_shortage_at_least`: recorded cash sales, counted cash and expenses with a known
+  payment method are right. It leaves out repayments, deposits, drawings and imprest.
 
 If any sale above zero has no known fuel, no product comparison is made; `station.sales_comparison_level` is
 `station` instead of `product`, and `station.pump_net_discrepancy` compares all
@@ -852,8 +885,8 @@ Each day has `attention`, an ordered list (high, medium, low severity) of
 are positive decimal strings; the code gives the direction. Codes are
 `overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
 `calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`, `blank_line`,
-`fuel_shortage`, `fuel_excess`, `tank_rise`, `fuel_movement`, `new_credit`, `delivery_shortage`, `delivery_excess`,
-`delivery_date`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
+`fuel_shortage`, `fuel_excess`, `reading_above_capacity`, `tank_rise`, `fuel_movement`, `new_credit`, `delivery_shortage`, `delivery_excess`,
+`delivery_date`, `delivery_tank_not_in_use`, `movement_exceeds_fuel`, `repayment`, `expenses`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
 `cash_shortfall`, `cash_excess`, `price_change`, `price_set_by_manager`, `correction_waiting` and
 `records_incomplete`. Messages come from saved results. A sales finding with
 `level: "station"` and `net: true` is not a result for any one fuel. The list is never
@@ -863,7 +896,8 @@ price effective on that day before its first financial submission. It adds
 `old_price` (absent when there was none), `new_price`, `changed_by` and `changed_at`, and when
 the litres are known `litres`, `pump_revenue_at_old_price` and `pump_revenue_at_new_price`.
 A manager's cut is repeated as low, with `since`, on later recorded days while it applies,
-until an owner sets a price or reviews its `price_change` alert.
+until an owner sets a price or reviews its `price_change` alert. Saving the same price again
+keeps the first date.
 There is one entry per change; saving the same amount is not listed, and later
 changes appear only as `price_change`. `blank_line` has `category` and `lines` (names):
 one medium entry per blank cash, POS, transfer or counted-cash line, and one low entry
@@ -872,13 +906,19 @@ answer at all is reported only as `incomplete_answer`, and `product` views omit 
 lines. `fuel_movement` lists each non-zero movement
 with `kind`, `litres`, `tank`, `product`, `through_nozzle`, `description`, `movement` (row ID)
 and, for metered fuel with a known price, `amount` at the selling price: medium for `return`
-and `other`, low otherwise. `new_credit` (low) has the day's total `amount` and `customers`
+and `other`, low otherwise. Fuel straight from a tank has `cost_amount` at the landing cost
+instead, and the message says when no reason was written. `new_credit` (low) has the day's total `amount` and `customers`
 (`name`, `amount`). `repayment` (low) has the same shape and is never part of expected cash.
 `expenses` (low) has `amount`, `cash_amount` and `expenses` (`description`, `amount`,
 `payment_method`). `movement_exceeds_fuel` (high) is an entry larger than the fuel that moved,
-with `litres` and `moved_litres`. `tank_rise` (high) is a tank holding more than its opening and recorded
+with `litres` and `moved_litres`; it also covers pumps that recorded more than the station can
+have held, without `tank`. `reading_above_capacity` (high) has `tank`, `product`, `reading`
+(`opening`, `closing` or `delivery`), `litres`, `capacity` and, for a delivery, `delivery`.
+`delivery_tank_not_in_use` (medium) has `tank`, `litres` and `delivery`. `fuel_shortage` and
+`fuel_excess` add `booked_elsewhere` (`tank`, `litres`, `kind`: `movement` or `delivery`) for
+entries of that fuel on a tank not in use. `tank_rise` (high) is a tank holding more than its opening and recorded
 deliveries allow. A finding with `at_least: true` is the least shortage that remains
-however the uncertain amounts turn out, never an exact figure. Comparisons with the
+however the uncertain amounts turn out, never an exact figure, with the readings assumed right. Comparisons with the
 tank-based sales estimate and calibration are not repeated here; they remain in
 the results and alerts.
 

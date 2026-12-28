@@ -101,7 +101,8 @@ def carried_price_cuts(station, start, end):
             for effective, _, _, row, amount in rows:
                 if effective > day: break
                 managed = bool(row and row.created_by and row.created_by.role == 'manager')
-                applied = row if managed else None
+                # The same price saved again changes nothing, so the cut keeps its first date.
+                if not (managed and applied and amount == applied.amount): applied = row if managed else None
                 if not managed: baseline = amount
                 elif row.id in reviewed: baseline, applied = amount, None
             if applied and applied.effective_from < day and baseline is not None and applied.amount < baseline:

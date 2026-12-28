@@ -38,7 +38,7 @@ def misdated_replacement(row):
     """Where the owner recorded a new meter that cannot be tied to this day."""
     from ..models import VerifiedOpening
     source, day = row.opening_source, row.revision.day.trading_date
-    if source and VerifiedOpening.objects.filter(nozzle_id=row.nozzle_id, meter_replaced=True, trading_date__lte=day,
+    if source and VerifiedOpening.objects.filter(nozzle_id=row.nozzle_id, meter_replaced=True, withdrawn_at__isnull=True, trading_date__lte=day,
                                                  trading_date__gt=source.revision.day.trading_date).exists():
         return f' More than one meter replacement was recorded since the last reading. The owner must date the one now in use {day}, the first recorded day after it.'
     return ''
@@ -119,6 +119,7 @@ def missing_answers(revision):
 
 def impossible_fuel(revision):
     """Entries that cannot be right as written, or cannot be placed. A doubtful tank reading is never one of them."""
+    from ..models import PumpTankMapping
     found, metered, pumped = [], {}, {}
     def refuse(code, category, message, **row):
         found.append({'code': code, 'category': category, 'fact': None, **row, 'message': message})
@@ -130,17 +131,30 @@ def impossible_fuel(revision):
     for row in revision.deliveries.order_by('id'):
         if row.delivery_date != revision.day.trading_date:
             refuse('delivery_date', 'deliveries', f'This delivery is dated {row.delivery_date}, not {revision.day.trading_date}. Correct the date, or record it on its own day.', delivery=row.pk)
-    for row in revision.readings.filter(nozzle__isnull=False).select_related('mapping'):
+    unmapped, tanks, pumps = set(), {}, {}
+    for row in revision.readings.filter(nozzle__isnull=False).select_related('mapping__tank', 'nozzle__pump'):
         if row.mapping_id:
             pumped.setdefault(row.mapping.tank_id, []).append(row.closing - row.opening if row.opening is not None else None)
+            tanks[row.mapping.tank_id] = row.mapping.tank
+            pumps[row.nozzle.pump_id] = row.mapping.tank_id
+        else:
+            unmapped.add(row.nozzle.pump.product_type)
     for tank, rows in metered.items():
         moved = pumped.get(tank, [])
-        if None in moved: continue
+        # An unmapped pump may draw from this tank. The missing mapping is reported with the result.
+        if None in moved or rows[0].tank.product_type in unmapped: continue
         claimed, moved = sum(row.quantity for row in rows), sum(moved)
         if claimed > moved:
             largest = max(rows, key=lambda row: (row.quantity, row.pk))
-            refuse('movement_exceeds_meter', 'movements', f'{largest.tank.label}: {claimed:,.2f} L was entered as returned or used through the nozzles, '
-                   f'but they pumped only {moved:,.2f} L. Check the litres and the nozzle readings.', movement=largest.pk, tank=tank)
+            label, product = largest.tank.label, largest.tank.product_type
+            # Pumps moved off this tank, or every tank in use for the fuel if no pump draws from it.
+            left = {pumps[pump] for pump in PumpTankMapping.objects.filter(tank_id=tank, pump_id__in=pumps).values_list('pump_id', flat=True)} - {tank}
+            others = sorted(tanks[key].label for key in (left or ({key for key, item in tanks.items() if item.product_type == product} if tank not in pumped else ())))
+            message = (f'{label}: {claimed:,.2f} L was entered as returned or used through the nozzles, but they pumped only {moved:,.2f} L.' if tank in pumped
+                       else f'{label}: {claimed:,.2f} L was entered as returned or used through the nozzles, but no pump drew from this tank on this date.')
+            message += (f" If the fuel came through a pump that now draws from {' or '.join(others)}, record it on that tank." if others
+                        else ' Check the litres and the nozzle readings.')
+            refuse('movement_exceeds_meter', 'movements', message, movement=largest.pk, tank=tank)
     return found
 
 

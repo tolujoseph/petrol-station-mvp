@@ -5,7 +5,7 @@ from django.utils import timezone
 from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObligation, OperationalAlert, NotificationRecipient, NotificationOutbox, Station
 from .access import lock_station_for_actor
 from .financial import station_finding
-from .physical import with_current_thresholds
+from .physical import above_capacity, with_current_thresholds
 from .stages import official_revisions
 from .stage_deadlines import submission_deadline
 from .price_history import price_changes
@@ -61,16 +61,20 @@ def detected_conditions(station, day):
                     basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
             if tank.get('raw_within_tolerance') is False: add('raw_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),difference=tank.get('raw_difference'),basis=payload.get('raw_difference_basis'),tolerance=tank.get('physical_tolerance'))
             if tank.get('adjusted_within_tolerance') is False: add('adjusted_physical',subject,result_id=physical.id,tank=subject,product=tank.get('product'),observed_rate=tank.get('observed_calibration_rate'),expected_rate=tank.get('calibration_rate'),tolerance=tank.get('calibration_tolerance'))
-            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])) or tank.get('movements_exceeding_fuel') or (tank.get('tank_movement_at_most') or '').startswith('-'):
-                add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'),exceeding=tank.get('movements_exceeding_fuel',[]))
+            if any('negative' in str(reason).lower() for reason in tank.get('reasons',[])) or tank.get('movements_exceeding_fuel') or (tank.get('tank_movement_at_most') or '').startswith('-') or above_capacity(tank):
+                add('stock_movement',subject,result_id=physical.id,tank=subject,product=tank.get('product'),exceeding=tank.get('movements_exceeding_fuel',[]),**({'above_capacity':found_above} if (found_above:=above_capacity(tank)) else {}))
             if tank.get('low_stock') is True: add('low_inventory',subject,result_id=physical.id,tank=subject,product=tank.get('product'),closing=tank.get('closing'),threshold=tank.get('low_stock_threshold'))
+        for row in payload.get('products',[]):
+            evaluated.add(('stock_movement',row['product']))
+            if row.get('pumped_above_stock'):
+                add('stock_movement',row['product'],result_id=physical.id,product=row['product'],exceeding=[{'basis':'stock',**row['pumped_above_stock']}])
         for item in payload.get('movements_on_unused_tanks',[]):
             add('stock_movement',item['tank'],result_id=physical.id,tank=item['tank'],product=item['product'],exceeding=[item])
         for nozzle in payload.get('nozzles',[]):
             if any('negative' in str(reason).lower() for reason in nozzle.get('reasons',[])):
                 add('stock_movement',f"nozzle:{nozzle.get('nozzle')}",result_id=physical.id,nozzle=nozzle.get('nozzle'))
         for item in payload.get('deliveries',[]):
-            if item.get('discrepancy') is True or item.get('attribution_valid') is False:
+            if item.get('discrepancy') is True or item.get('attribution_valid') is False or item.get('tank_in_use') is False:
                 add('delivery',item.get('id'),result_id=physical.id,delivery=item.get('id'))
     financial=FinancialCalculation.objects.filter(station=station,trading_date=day,current=True,financial_revision=fin,operational_revision=op,physical_calculation=physical).first() if fin and not fin.needs_equipment_review and not fin.needs_legacy_review else None
     if financial:

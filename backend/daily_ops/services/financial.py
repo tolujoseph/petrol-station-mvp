@@ -69,6 +69,8 @@ def blank_lines(station, day, revision, facts):
 def shortage_bounds(revision, facts, amounts, doubtful, rows, station_pump, pump_net, cash_difference):
     """Shortages that remain even if every uncertain amount is counted in the manager's favour.
 
+    They assume meter readings, prices and the amounts recorded with a known kind are right.
+
     Each is null when the exact figure is known, when a needed answer is missing, or when
     no shortage is certain. One fuel's excess is never set against another's shortage.
     """
@@ -81,7 +83,7 @@ def shortage_bounds(revision, facts, amounts, doubtful, rows, station_pump, pump
                                                 and (f.id in doubtful['lineage'] or not f.product_type))]
     for row in rows:
         product, bound = row['product'], None
-        revenue = row['pump_revenue'] if row['pump_revenue'] is not None else row['pump_revenue_at_least']
+        revenue = row['pump_revenue_at_least'] if row['pump_revenue_at_least'] is not None else row['pump_revenue']
         if row['pump_shortage'] is None and revenue is not None and sales_known:
             possible = sum((f.amount for f in unsure if f.id in doubtful['unresolved'] or f.product_type in ('', product)), ZERO)
             bound = certain(revenue - sum((amounts[product][kind] for kind in SALES), ZERO) - possible)
@@ -89,8 +91,8 @@ def shortage_bounds(revision, facts, amounts, doubtful, rows, station_pump, pump
         row['pump_shortage_at_least_exceeds_tolerance'] = bound > row['financial_tolerance'] if bound is not None and row['financial_tolerance'] is not None else None
     net = cash = sales_before = cash_before = None
     if pump_net is None and sales_known:
-        if station_pump is None:
-            station_pump = sum((row['pump_revenue'] or row['pump_revenue_at_least'] or ZERO for row in rows), ZERO)
+        if station_pump is None or any(row['pump_revenue_at_least'] is not None for row in rows):
+            station_pump = sum((row['pump_revenue_at_least'] if row['pump_revenue_at_least'] is not None else row['pump_revenue'] or ZERO for row in rows), ZERO)
         recorded = sum((a[kind] for a in amounts.values() for kind in SALES), ZERO)
         # Sales without a fuel are already in `recorded`, so only the doubtful ones are added.
         net = certain(station_pump - recorded - sum((f.amount for f in unsure if f.id in doubtful['unresolved'] | doubtful['lineage']), ZERO))
@@ -237,7 +239,7 @@ def calculate(station, day, op, fin, physical):
         # What the pumps sold rests on nozzle readings, so a doubtful tank side does not remove it.
         pump_vol, pump_vol_least = (Decimal(p[k]) if p and p.get(k) is not None else None for k in ('chargeable_pump_volume', 'chargeable_pump_volume_at_least'))
         pump = pump_vol * selling if pump_vol is not None and selling is not None else None
-        pump_least = pump_vol_least * selling if pump is None and pump_vol_least is not None and selling is not None else None
+        pump_least = pump_vol_least * selling if pump_vol_least is not None and selling is not None else None
         fuel = sales_vol * landing if sales_vol is not None and landing is not None else None
         non_sales = consumed * landing if consumed is not None and landing is not None else None
         product_sales_uncertain = any(not f.product_type or f.product_type == product for f in ambiguous_sales)

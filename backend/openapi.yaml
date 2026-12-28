@@ -241,6 +241,48 @@ paths:
         '409': {description: Evidence is unavailable or the accounting month is closed}
         '503':
           $ref: '#/components/responses/AuditUnavailable'
+  /station/openings/{opening_id}/withdraw/:
+    post:
+      summary: Owner withdraws a meter replacement; repeating changes nothing
+      parameters:
+        - {name: opening_id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string}
+      responses:
+        '200':
+          description: The opening, marked withdrawn, and the days recalculated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, nozzle, trading_date, reading, reason, meter_replaced, withdrawn_at, withdrawn_by, withdrawal_reason, recalculation]
+                properties:
+                  id: {type: integer}
+                  tank: {type: [integer, 'null']}
+                  nozzle: {type: integer}
+                  trading_date: {type: string, format: date}
+                  reading: {type: string}
+                  reason: {type: string}
+                  meter_replaced: {type: boolean}
+                  verified_by: {type: integer}
+                  verified_at: {type: string, format: date-time}
+                  withdrawn_at: {type: string, format: date-time}
+                  withdrawn_by: {type: integer}
+                  withdrawal_reason: {type: string}
+                  recalculation:
+                    type: object
+                    properties:
+                      calculated: {type: array, items: {type: string, format: date}}
+                      pending: {type: array, items: {type: string, format: date}}
+        '400': {description: Not a meter replacement, no reason, or a closed month}
+        '404': {description: Not an owner of this station, or no such opening}
   /station/oversight/daily/:
     get:
       operationId: getDailyOversight
@@ -408,8 +450,8 @@ components:
         code:
           type: string
           enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
-                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
-                 delivery_excess, delivery_date, sales_shortfall, sales_excess, negative_expected_cash,
+                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, reading_above_capacity, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
+                 delivery_excess, delivery_date, delivery_tank_not_in_use, sales_shortfall, sales_excess, negative_expected_cash,
                  cash_shortfall, cash_excess, price_change, price_set_by_manager, correction_waiting, records_incomplete]
         severity: {type: string, enum: [high, medium, low]}
         message: {type: string}
@@ -445,6 +487,19 @@ components:
               amount: {type: string}
               payment_method: {type: string}
         moved_litres: {type: string}
+        capacity: {type: string}
+        reading: {type: string, enum: [opening, closing, delivery]}
+        delivery: {type: integer}
+        cost_amount: {type: string, description: Value at landing cost of fuel taken straight from a tank.}
+        booked_elsewhere:
+          type: array
+          items:
+            type: object
+            required: [tank, litres, kind]
+            properties:
+              tank: {type: integer}
+              litres: {type: string}
+              kind: {type: string, enum: [movement, delivery]}
         since: {type: string, format: date}
         pump_revenue_at_old_price: {type: string}
         pump_revenue_at_new_price: {type: string}

@@ -4,8 +4,9 @@ Submitted facts are already committed when this runs. RecalculationObligation is
 the durable record of what is still pending or failed, so there is no queue.
 """
 import logging
+from datetime import UTC, datetime
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Max, Q
 from django.http import Http404
 from django.utils import timezone
 from ..models import FinancialCalculation, PhysicalCalculation, RecalculationObligation, StageRevision
@@ -73,17 +74,18 @@ def calculation_failed(row):
 def process_outstanding(station, actor, *, start=None, after=None, limit=MAX_FOLLOWING_DAYS, owner_only=False, publishing=False):
     """Calculate up to `limit` outstanding days, each tried at most once.
 
-    Days go in date order with those that failed before last, and a failure does not use
+    Days go in date order, then those that failed before, least recently tried first, and a failure does not use
     up the limit, so a day that keeps failing never holds back a healthy one. Attempts
     stop at three times the limit in case everything is failing.
     """
-    results, tried, closed = [], set(), closed_months(station)
+    results, tried, closed, never = [], set(), closed_months(station), datetime.min.replace(tzinfo=UTC)
     while len(tried) < limit * 3 and sum(not calculation_failed(row) for row in results) < limit:
-        failed = set(RecalculationObligation.objects.filter(station=station, status='failed').values_list('trading_date', flat=True))
+        failed = dict(RecalculationObligation.objects.filter(station=station, status='failed').order_by().values_list('trading_date')
+                      .annotate(tried_at=Max('updated_at')))
         ready = [day for day in outstanding_dates(station, start=start, after=after) if day not in tried and day.replace(day=1) not in closed]
         if not ready:
             break
-        day = min(ready, key=lambda value: (value in failed, value))
+        day = min(ready, key=lambda value: (value in failed, failed.get(value, never), value))
         tried.add(day)
         results.append({'trading_date': day, **process_day(station, day, actor, owner_only=owner_only, publishing=publishing)})
     # Includes anything skipped for a closed month and anything that failed again.

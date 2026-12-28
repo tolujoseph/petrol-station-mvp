@@ -209,10 +209,16 @@ class VerifiedOpening(models.Model):
     reason = models.TextField(blank=True)
     # Starts a new meter: this reading outranks the previous closing on its date.
     meter_replaced = models.BooleanField(default=False, db_default=False)
+    # A withdrawn replacement stays in the history but opens nothing.
+    withdrawn_at = models.DateTimeField(null=True, blank=True)
+    withdrawn_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='withdrawn_openings')
+    withdrawal_reason = models.TextField(blank=True, default='', db_default='')
 
     class Meta:
         constraints = [
             models.CheckConstraint(condition=Q(meter_replaced=False) | (Q(nozzle__isnull=False) & ~Q(reason='')), name='opening_replaced_meter_reasoned'),
+            models.CheckConstraint(condition=Q(withdrawn_at__isnull=True, withdrawn_by__isnull=True, withdrawal_reason='') | (
+                Q(meter_replaced=True, withdrawn_at__isnull=False, withdrawn_by__isnull=False) & ~Q(withdrawal_reason='')), name='opening_withdrawal_reasoned'),
             models.CheckConstraint(condition=(Q(tank__isnull=False, nozzle__isnull=True) | Q(tank__isnull=True, nozzle__isnull=False)), name='opening_exactly_one_equipment'),
             models.CheckConstraint(condition=Q(reading__gte=0), name='opening_nonnegative'),
         ]

@@ -18,7 +18,7 @@ from .financial import FinancialView, FinancialFieldView, FinancialCorrectionRev
 from .financial_resolution import FinancialAmbiguityResolutionView, FinancialResolutionImpactRecoveryView
 from .dispenser_measurements import DispenserMeasurementView
 from .physical import PhysicalView, InventoryView, CapacityAttestationView, ThresholdAttestationView
-from .foundation import EquipmentView, MappingHistoryView, OpeningView, PriceView, ProductReconciliationView
+from .foundation import EquipmentView, MappingHistoryView, OpeningView, OpeningWithdrawalView, PriceView, ProductReconciliationView
 from .stages import ReadingSetupView, TradingDayView, DraftCreateView, RevisionView, SubmissionView, RevisionHistoryView, EvidenceView, EvidenceDownloadView, EvidenceRecoveryView, OfficialView, HistoricalEquipmentView, DraftHandoverView, FinancialLineageRecoveryView
 
 from .views import (
@@ -104,6 +104,7 @@ urlpatterns = [
     path('station/equipment/<str:kind>/', EquipmentView.as_view()),
     path('station/equipment/<str:kind>/<int:pk>/', EquipmentView.as_view()),
     path('station/openings/', OpeningView.as_view()),
+    path('station/openings/<int:pk>/withdraw/', OpeningWithdrawalView.as_view()),
     path('station/prices/', PriceView.as_view()),
     path('station/product-reconciliation/', ProductReconciliationView.as_view()),
     # Authentication and CSRF

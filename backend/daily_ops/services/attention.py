@@ -9,7 +9,7 @@ from django.db.models import F
 from ..models import (BankDeposit, FinancialCorrectionReview, Nozzle, OperationalAlert, RecalculationObligation, StageFinancialFact, StageMovement,
                       StageRevision, Tank)
 from .financial import station_finding
-from .physical import is_outdated, raw_basis_applies
+from .physical import above_capacity, is_outdated, raw_basis_applies
 from .price_history import carried_price_cuts, manager_price_changes
 from .recalculation_obligations import explain
 from .stage_deadlines import LAGOS
@@ -23,7 +23,7 @@ SEVERITIES = ('high', 'medium', 'low')
 # Causes that already have their own line in the summary.
 EXPLAINED_ELSEWHERE = ('submission is missing', 'physical calculation is missing', 'Physical product coverage',
                        'Sales without product attribution', 'Expense payment method', 'Required or valid financial facts',
-                       'Negative tank movement', 'unresolved or inconsistent classifications')
+                       'Negative tank movement', 'exceeds historical tank capacity', 'unresolved or inconsistent classifications')
 
 
 def plain(value):
@@ -168,10 +168,10 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
     for change in context['manager_prices'].get(day, []):
         if not product or change['product'] == product:
             manager_price(add, change, physical)
-    prices = {row['product']: (row.get('selling_price') or {}).get('amount') for row in financial.payload.get('products', [])} if financial else {}
+    prices = {row['product']: [(row.get(key) or {}).get('amount') for key in ('selling_price', 'landing_cost')] for row in financial.payload.get('products', [])} if financial else {}
     for row in context['movements'].get(revisions['operational'].id if revisions.get('operational') else None, []):
         if not product or row.tank.product_type == product:
-            fuel_movement(add, row, prices.get(row.tank.product_type))
+            fuel_movement(add, row, *prices.get(row.tank.product_type, (None, None)))
     for change in context['carried_prices'].get(day, []):
         if any(revisions.values()) and (not product or change['product'] == product):
             carried_price(add, change)
@@ -233,7 +233,7 @@ MOVEMENT_USES = {'return': 'returned to the tank', 'other': 'used for another pu
                  'vehicle': 'used by a vehicle', 'calibration': 'used for calibration'}
 
 
-def fuel_movement(add, row, price):
+def fuel_movement(add, row, price, cost):
     """Fuel recorded as not sold. Neutral wording: this is a record to check, not a finding."""
     how = 'through a pump nozzle' if row.through_nozzle else 'straight from the tank'
     message = f'{row.tank.label}: {litres(row.quantity)} {MOVEMENT_USES.get(row.kind, row.kind)}, {how}, was recorded by the manager.'
@@ -241,11 +241,15 @@ def fuel_movement(add, row, price):
     value = row.quantity * Decimal(price) if row.through_nozzle and price is not None else None
     if value is not None:
         message += f' It is not counted as sold; at the selling price it is worth {naira(value)}.'
+    # Fuel straight from the tank was never on the pumps, so it is shown at what it cost.
+    cost_value = row.quantity * Decimal(cost) if not row.through_nozzle and cost is not None else None
+    if cost_value is not None:
+        message += f' At landing cost it is worth {naira(cost_value)}.'
     note = ' '.join(row.description.split())
-    message += f' Reason given: {note.rstrip(".")}.' if note else ' No reason was given.' if row.kind in REASON_REQUIRED else ''
+    message += f' Reason given: {note.rstrip(".")}.' if note else ' No reason was given.' if row.kind in REASON_REQUIRED or not row.through_nozzle else ''
     add('fuel_movement', 'medium' if row.kind in REASON_REQUIRED else 'low', message + ' Please check.', kind=row.kind, litres=str(row.quantity),
         tank=row.tank_id, product=row.tank.product_type, through_nozzle=row.through_nozzle, description=note or None,
-        amount=str(value) if value is not None else None, movement=row.id)
+        amount=str(value) if value is not None else None, cost_amount=str(cost_value) if cost_value is not None else None, movement=row.id)
 
 
 def blank_line_findings(add, payload):
@@ -266,19 +270,34 @@ def blank_line_findings(add, payload):
         add('blank_line', 'low', message, category=category, lines=names)
 
 
+CAPACITY_READINGS = {'opening': 'the opening fuel of {} is', 'closing': 'the closing reading of {} is', 'delivery': 'one delivery of {} is'}
+
+
 def fuel_findings(add, payload, tanks, product):
+    unused = [(item['tank'], item['product'], item['claimed'], 'movement') for item in payload.get('movements_on_unused_tanks', [])]
+    unused += [(item['tank'], item['product'], item['received'], 'delivery') for item in payload.get('deliveries', [])
+               if item.get('tank_in_use') is False and Decimal(item['received'])]
     for tank in payload.get('tank_groups', []):
         if product and tank.get('product') != product: continue
         name = tanks.get(tank['tank'], f"Tank {tank['tank']}")
+        elsewhere = [(tanks.get(key, 'another tank'), amount, kind, key) for key, fuel, amount, kind in unused if fuel == tank.get('product')]
+        booked = ''.join(f' {litres(amount)} was also {"entered as delivered to" if kind == "delivery" else "booked on"} {label}, which was not in use that day.'
+                         for label, amount, kind, _ in elsewhere)
+        others = {'booked_elsewhere': [{'tank': key, 'litres': str(amount), 'kind': kind} for _, amount, kind, key in elsewhere]} if elsewhere else {}
+        for item in above_capacity(tank):
+            add('reading_above_capacity', 'high', f"{name}: {CAPACITY_READINGS[item['reading']].format(litres(item['litres']))} more than the tank holds "
+                f"({litres(item['capacity'])}). The figure or the recorded capacity is wrong, so a fuel shortage cannot be ruled out. Please check.",
+                ('stock_movement', str(tank['tank'])), litres=str(item['litres']), capacity=str(item['capacity']), reading=item['reading'],
+                delivery=item.get('delivery'), product=tank.get('product'), tank=tank['tank'])
         for item in tank.get('movements_exceeding_fuel', []):
             add('movement_exceeds_fuel', 'high', f"{name}: {litres(item['claimed'])} was entered as fuel "
                 + (f"returned or used through the nozzles, but they pumped only {litres(item['moved'])}." if item['basis'] == 'meter'
                    else f"used but not sold, but only {litres(item['moved'])} left the tank.") + ' The entry is larger than the fuel that moved. Please check it.',
                 ('stock_movement', str(tank['tank'])), litres=str(item['claimed']), moved_litres=str(item['moved']), product=tank.get('product'), tank=tank['tank'])
         if tank.get('raw_shortage_at_least_exceeds_tolerance'):
-            add('fuel_shortage', 'high', f"{name}: at least {litres(tank['raw_shortage_at_least'])} left the tank and is not explained by pump sales, "
-                'even if every recorded use and doubtful entry is believed.', ('raw_physical', str(tank['tank'])),
-                litres=str(Decimal(tank['raw_shortage_at_least'])), product=tank.get('product'), tank=tank['tank'], at_least=True)
+            add('fuel_shortage', 'high', f"{name}: at least {litres(tank['raw_shortage_at_least'])} left the tank and is not explained by pump sales. "
+                f'Every recorded use is allowed for; the tank and meter readings are assumed to be right.{booked}', ('raw_physical', str(tank['tank'])),
+                litres=str(Decimal(tank['raw_shortage_at_least'])), product=tank.get('product'), tank=tank['tank'], at_least=True, **others)
         moved = tank.get('tank_movement') if tank.get('tank_movement') is not None else tank.get('tank_movement_at_most')
         if moved is not None and (rise := Decimal(moved)) < 0:
             add('tank_rise', 'high', f"{tanks.get(tank['tank'], 'Tank')}: the tank ended the day with {litres(rise)} more than its opening fuel and recorded "
@@ -297,15 +316,20 @@ def fuel_findings(add, payload, tanks, product):
         short = value < 0
         message = (f'{label}: {litres(value)} left the tank and is not explained by pump sales or recorded own use.' if short
                    else f'{label}: the pumps recorded {litres(value)} more for sale than left the tank for sale.')
-        add('fuel_shortage' if short else 'fuel_excess', 'high' if short else 'medium', message, ('raw_physical', str(tank['tank'])),
-            litres=str(abs(value)), product=tank.get('product'), tank=tank['tank'])
+        add('fuel_shortage' if short else 'fuel_excess', 'high' if short else 'medium', message + booked, ('raw_physical', str(tank['tank'])),
+            litres=str(abs(value)), product=tank.get('product'), tank=tank['tank'], **others)
+    for row in payload.get('products', []):
+        if (item := row.get('pumped_above_stock')) and (not product or row['product'] == product):
+            add('movement_exceeds_fuel', 'high', f"The pumps recorded {litres(item['claimed'])} of {FUELS.get(row['product'], row['product'])}, but the station can have held only "
+                f"{litres(item['moved'])} that day, counting every recorded delivery. A meter or tank reading may be wrong, or a delivery may be missing. Please check.",
+                ('stock_movement', row['product']), litres=str(item['claimed']), moved_litres=str(item['moved']), product=row['product'])
     for item in payload.get('movements_on_unused_tanks', []):
         if product and item['product'] != product: continue
         add('movement_exceeds_fuel', 'high', f"{tanks.get(item['tank'], 'Tank')}: {litres(item['claimed'])} was entered as fuel not sold, but this tank was not in use that day. "
             'Please check it.', ('stock_movement', str(item['tank'])), litres=str(item['claimed']), moved_litres='0', product=item['product'], tank=item['tank'])
     products = {tank.get('tank'): tank.get('product') for tank in payload.get('tank_groups', [])}
     for item in payload.get('deliveries', []):
-        fuel = products.get(item.get('tank'))
+        fuel = products.get(item.get('tank')) or item.get('product')
         if product and fuel != product: continue
         label, alert = tanks.get(item.get('tank'), f"Tank {item.get('tank')}"), ('delivery', str(item.get('id')))
         if item.get('discrepancy') is True:
@@ -314,6 +338,9 @@ def fuel_findings(add, payload, tanks, product):
             add('delivery_shortage' if short else 'delivery_excess', 'high' if short else 'medium',
                 f"{label}: {litres(item['purchased'])} was bought but {litres(item['received'])} was received, {litres(missing)} {'short' if short else 'over'}.",
                 alert, litres=str(abs(missing)), product=fuel, tank=item.get('tank'))
+        if item.get('tank_in_use') is False and Decimal(item['received']):
+            add('delivery_tank_not_in_use', 'medium', f"{label}: {litres(item['received'])} was entered as delivered, but this tank was not listed as in use that day. "
+                'Put the tank in use for this date, or have the delivery corrected.', alert, litres=str(item['received']), product=fuel, tank=item['tank'], delivery=item['id'])
         if item.get('attribution_valid') is False:
             add('delivery_date', 'medium', f"{label}: a delivery is dated {item.get('delivery_date')}, not this trading day.",
                 alert, product=fuel, tank=item.get('tank'))
@@ -341,14 +368,14 @@ def money_findings(add, payload, product):
     for index, row in enumerate(row for row in least if not product or row['product'] == product):
         value, fuel = row['pump_shortage_at_least'], FUELS.get(row['product'], row['product'])
         add('sales_shortfall', 'high', f'Recorded sales of {fuel} are at least {naira(value)} less than the pumps show, '
-            f"even if every uncertain entry is believed.{whole if not index else ''}",
+            f"with every uncertain entry counted in the manager's favour. The meter readings are assumed to be right.{whole if not index else ''}",
             ('pump_financial', row['product']), amount=str(Decimal(value)), product=row['product'], at_least=True)
     if product: return
     if found := station_finding(payload):
         value, at_least = found
         short = value > 0
         if at_least:
-            message, extra = f'recorded sales are at least {naira(value)} less than the pumps show, even if every uncertain amount was a sale. ', {'at_least': True}
+            message, extra = f'recorded sales are at least {naira(value)} less than the pumps show, even if every uncertain amount was a sale. The meter readings are assumed to be right. ', {'at_least': True}
         else:
             message, extra = f"recorded sales are {naira(value)} {'less' if short else 'more'} than the pumps show. ", {}
         add('sales_shortfall' if short else 'sales_excess', 'high' if short else 'medium',
@@ -366,7 +393,7 @@ def money_findings(add, payload, product):
     note = f" Not counted in this figure: {', '.join(moved)}." if moved else ''
     if difference is None and cash.get('cash_shortage_at_least') is not None:
         value = cash['cash_shortage_at_least']
-        add('cash_shortfall', 'high', f'Counted cash is at least {naira(value)} less than expected, even if every uncertain amount was paid out in cash.{note}',
+        add('cash_shortfall', 'high', f'Counted cash is at least {naira(value)} less than expected, even if every uncertain amount was paid out in cash. The recorded cash sales and count are assumed to be right.{note}',
             ('cash', ''), amount=str(Decimal(value)), at_least=True)
     if difference is not None and Decimal(difference):
         value = Decimal(difference)

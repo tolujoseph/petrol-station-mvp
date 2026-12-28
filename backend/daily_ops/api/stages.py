@@ -557,9 +557,11 @@ class SubmissionView(APIView):
                     raise ValidationError({'readings': 'All active nozzles and tanks require closing readings.'})
                 if any((r.nozzle_id is not None and r.nozzle_id not in required_nozzles) or (r.tank_id is not None and r.tank_id not in required_tanks) for r in rows):
                     raise ValidationError({'readings': 'A reading refers to equipment not active in the dated configuration.'})
-                for field in ('deliveries', 'movements'):
-                    if getattr(rev, field).exclude(tank_id__in=required_tanks).exists():
-                        raise ValidationError({field: 'Choose a tank that was in use on this trading date.'})
+                # A proposal cannot be edited, so publishing one leaves this visible to the owner instead.
+                for field, name in (('deliveries', 'delivery'), ('movements', 'fuel entry')) if not self.approve_proposal else ():
+                    if row := getattr(rev, field).exclude(tank_id__in=required_tanks).select_related('tank').order_by('id').first():
+                        raise ValidationError({field: f'{row.tank.label} is not listed as in use on {rev.day.trading_date}. If the tank is right, ask the owner to put it in use '
+                                                      f'for this date, then submit again. Keep the {name}; your draft is saved.'})
                 if station.operational_cutover:
                     if not required_nozzles or not required_tanks:
                         raise ValidationError({'equipment': 'Confirm the applicable nozzles and tanks before the pilot.'})

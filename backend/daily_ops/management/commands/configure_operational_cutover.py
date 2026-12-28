@@ -49,7 +49,7 @@ class Command(BaseCommand):
                     raise CommandError('Verify the dated equipment configuration first.')
                 for kind, ids in [('nozzle', config.nozzle_ids), ('tank', config.tank_ids)]:
                     observed = VerifiedOpening.objects.filter(
-                        trading_date=day, **{f'{kind}_id__in': ids},
+                        trading_date=day, withdrawn_at__isnull=True, **{f'{kind}_id__in': ids},
                     ).values_list(f'{kind}_id', flat=True)
                     if missing := sorted(set(ids) - set(observed)):
                         raise CommandError(f'Missing verified {kind} openings: {missing}')

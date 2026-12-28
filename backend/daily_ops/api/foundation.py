@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -230,8 +231,9 @@ class OpeningInput(serializers.ModelSerializer):
     trading_date = BusinessDateField()
     class Meta:
         model = VerifiedOpening
-        fields = ('id', 'tank', 'nozzle', 'trading_date', 'reading', 'reason', 'meter_replaced', 'verified_by', 'verified_at')
-        read_only_fields = ('id', 'verified_by', 'verified_at')
+        fields = ('id', 'tank', 'nozzle', 'trading_date', 'reading', 'reason', 'meter_replaced', 'verified_by', 'verified_at',
+                  'withdrawn_at', 'withdrawn_by', 'withdrawal_reason')
+        read_only_fields = ('id', 'verified_by', 'verified_at', 'withdrawn_at', 'withdrawn_by', 'withdrawal_reason')
 
 
 def refuse_unused_opening(station, data):
@@ -244,7 +246,7 @@ def refuse_unused_opening(station, data):
     earlier = current['opening_source'] or current['legacy_tank_reading']
     if current['verified_opening'] and current['verified_opening'].meter_replaced:
         raise ValidationError({'detail': f'A replaced meter already sets the opening for {day}, so this reading would not be used. '
-                                         'To change it, send the reading again as a replaced meter with a reason.'})
+                                         'To change it, send the reading again as a replaced meter with a reason, or withdraw the replacement.'})
     if earlier:
         since = earlier.revision.day.trading_date if current['opening_source'] else earlier.daily_entry.entry_date
         advice = ('If the meter was replaced, record it as a replaced meter; if the closing is wrong, correct that day.' if data.get('nozzle')
@@ -257,7 +259,6 @@ class OpeningView(APIView):
 
     def get(self, request):
         station = station_for(request.user, request=request)
-        from django.db.models import Q
         qs = VerifiedOpening.objects.filter(Q(tank__station=station) | Q(nozzle__pump__station=station)).order_by('-trading_date', '-verified_at', '-id')
         for key in ('tank', 'nozzle'):
             if key in request.query_params:
@@ -302,14 +303,43 @@ class OpeningView(APIView):
             obj = VerifiedOpening(**data, verified_by=request.user)
             check_model(obj)
             obj.save()
-            from ..services.physical import invalidate
-            invalidate(station, data['trading_date'], f'Invalidated by verified opening {obj.pk}.')
-            # Preserve previously submitted readings and flag any inherited
-            # openings that may now require historical review.
-            from ..models import StageRevision
-            StageRevision.objects.filter(day__station=station, day__trading_date__gte=data['trading_date'], stage='operational', status='submitted').update(
-                calculation_status='unavailable', calculation_reason=f'Invalidated by verified opening {obj.pk}; historical review is required.')
+            opening_changed(station, obj, f'verified opening {obj.pk}')
         return Response({**OpeningInput(obj).data, 'recalculation': recalculate_from(station, data['trading_date'], request.user)}, status=201)
+
+
+def opening_changed(station, opening, source):
+    """Keep submitted readings and have later days read their openings again."""
+    from ..models import StageRevision
+    from ..services.physical import invalidate
+    invalidate(station, opening.trading_date, f'Invalidated by {source}.')
+    StageRevision.objects.filter(day__station=station, day__trading_date__gte=opening.trading_date, stage='operational', status='submitted').update(
+        calculation_status='unavailable', calculation_reason=f'Invalidated by {source}; historical review is required.')
+
+
+class OpeningWithdrawalView(APIView):
+    """The owner takes back a meter replacement; the previous closing opens the nozzle again."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        class Input(serializers.Serializer):
+            reason = serializers.CharField()
+        station = station_for(request.user, request=request, write=True)
+        payload = Input(data=request.data); payload.is_valid(raise_exception=True)
+        with transaction.atomic():
+            lock_authorized_station(request, station, write=True)
+            obj = VerifiedOpening.objects.filter(Q(tank__station=station) | Q(nozzle__pump__station=station), pk=pk).first()
+            if not obj: raise Http404
+            if not obj.meter_replaced:
+                raise ValidationError({'detail': 'Only a meter replacement can be withdrawn.'})
+            if not obj.withdrawn_at:
+                from ..services.month_closure import require_open
+                require_open(station, obj.trading_date, onward=True)
+                # Corrected versions go together, or an earlier one would come back into use.
+                VerifiedOpening.objects.filter(nozzle=obj.nozzle, trading_date=obj.trading_date, meter_replaced=True, withdrawn_at__isnull=True).update(
+                    withdrawn_at=timezone.now(), withdrawn_by=request.user, withdrawal_reason=payload.validated_data['reason'])
+                obj.refresh_from_db()
+                opening_changed(station, obj, f'withdrawal of meter replacement {obj.pk}')
+        return Response({**OpeningInput(obj).data, 'recalculation': recalculate_from(station, obj.trading_date, request.user)})
 
 
 class PriceInput(serializers.ModelSerializer):
