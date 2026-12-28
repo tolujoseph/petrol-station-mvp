@@ -82,7 +82,7 @@ def sales_methods(payload, product):
             output[kind]=None
             continue
         rows=[row for row in included if row.get('classification')==kind and (not product or row.get('product') in ('',product))]
-        if any(row.get('lineage_ambiguous') or (product and not row.get('product')) or number(row.get('amount')) is None for row in rows):
+        if any(row.get('lineage_ambiguous') or (product and not row.get('product') and number(row.get('amount')) != 0) or number(row.get('amount')) is None for row in rows):
             output[kind]=None
         else:
             output[kind]=sum((number(row['amount']) for row in rows),Decimal('0'))

@@ -1,7 +1,7 @@
 """Answers a manager must give before a record becomes official.
 
 Drafts may leave answers blank. "Not sure" and "none" are both valid answers; a
-blank is not. Nothing here changes or infers a recorded amount.
+blank is not. A recorded zero needs no further detail. Nothing here changes or infers a recorded amount.
 """
 from rest_framework.exceptions import APIException, ValidationError
 from .financial_facts import effective_facts
@@ -56,10 +56,10 @@ def missing_answers(revision):
     if revision.stage == 'financial':
         for fact in effective_facts(revision.financial_facts.order_by('id')):
             name = NAMES.get(fact.classification)
-            if fact.classification in PRODUCT_REQUIRED and not fact.product_type and not fact.product_unknown:
+            if fact.classification in PRODUCT_REQUIRED and fact.amount and not fact.product_type and not fact.product_unknown:
                 missing.append({'code': 'product', 'category': fact.classification, 'fact': fact.pk,
                                 'message': f'Choose the fuel for {name}, or choose Not sure.'})
-            if fact.classification == 'expense' and not fact.payment_method.strip():
+            if fact.classification == 'expense' and fact.amount and not fact.payment_method.strip():
                 missing.append({'code': 'payment_method', 'category': 'expense', 'fact': fact.pk,
                                 'message': 'Choose how this expense was paid, or choose Not sure.'})
     for category in unanswered_categories(revision):

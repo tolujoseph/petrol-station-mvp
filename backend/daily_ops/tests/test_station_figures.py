@@ -10,7 +10,7 @@ from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.test import TestCase
 from django.utils import timezone
-from daily_ops.models import (AccountingMonthEvent, FinancialCalculation, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
+from daily_ops.models import (AccountingMonthEvent, FinancialCalculation, FinancialFieldVersion, PhysicalCalculation, ProductPrice, ProductReconciliationSettings,
                               ProductSettings, RecalculationObligation, Station)
 from daily_ops.services.alerts import refresh_day
 from daily_ops.tests.petrol_station import DAY, PetrolStation
@@ -523,3 +523,128 @@ class PilotMonthClosureTests(FigureCase):
         self.assertEqual(self.api.post(url, body, format='json').status_code, 400)
         self.assertFalse(self.api.get(url).data['closed'])
         self.assertTrue(Station.objects.get(pk=self.station.id).operational_cutover)
+
+
+class BlankLineTests(FigureCase):
+    def setUp(self):
+        super().setUp()
+        ProductReconciliationSettings.objects.update(calibration_rate=0)  # So 100 L pumped and 100 L gone agree on every measure.
+        self.openings(tank='1000', first='0', second='0')
+        self.pumps_and_tank(tank='900', first='60', second='40', confirmed_none=['deliveries'])
+
+    def line(self, name, kind='pos_sales', since='2026-01-01', **fields):
+        return FinancialFieldVersion.objects.create(station=self.station, name=name, classification=kind, effective_from=since, created_by=self.owner, **fields)
+
+    def record(self, *rows, none=('sales_transfer', 'credit_sales', 'expense')):
+        # 100 L x 900 = 90,000, all accounted for.
+        return self.money(facts=[{'classification': 'gross_cash_sales', 'amount': '50000', 'product_type': 'PMS'},
+                                 {'classification': 'actual_remaining_cash', 'amount': '50000'}, *rows], none=none)
+
+    def pos(self, line, amount='40000', **fuel):
+        return {'field_version': line.id, 'amount': amount, **(fuel or ({'product_type': 'PMS'} if amount != '0' else {}))}
+
+    def blanks(self, day=DAY):
+        return [row for row in self.result(day)['incomplete'] if row['code'] == 'blank_line']
+
+    def test_blank_line_prompts_without_changing_the_result(self):
+        moniepoint, zenith = self.line('Moniepoint POS'), self.line('Zenith POS')
+        self.record(self.pos(moniepoint))
+        result = self.result()
+        self.assertEqual(result['incomplete'], [{
+            'code': 'blank_line', 'category': 'pos_sales', 'message': 'Zenith POS (POS sales) was left blank. Enter 0 if there was none.',
+            'amount': None, 'fact_ids': [], 'field_version': zenith.id, 'field_name': 'Zenith POS'}])
+        self.assertEqual((result['status'], result['reasons']), ('available', []))
+        self.money_is(result['station']['accounted_revenue'], '90000'); self.money_is(result['products'][0]['pump_shortage'], '0')
+        self.money_is(result['cash']['cash_discrepancy'], '0')
+        self.assertEqual(self.alerts(), {})
+        self.assertEqual(self.attention(), [{'code': 'blank_line', 'severity': 'medium', 'category': 'pos_sales', 'lines': ['Zenith POS'],
+                                            'message': 'Zenith POS (POS sales) was left blank. Enter 0 if there was none.'}])
+        self.assertEqual(self.codes(product='PMS'), [])
+
+    def test_explicit_zero_needs_no_fuel_and_clears_the_line(self):
+        moniepoint, zenith = self.line('Moniepoint POS'), self.line('Zenith POS')
+        self.record(self.pos(moniepoint), self.pos(zenith, '0'))
+        self.assertEqual(self.result()['incomplete'], []); self.assertEqual(self.attention(), [])
+
+    def test_unnamed_amount_is_mentioned_but_does_not_stand_in_for_the_line(self):
+        self.line('Zenith POS')
+        sent = self.record({'classification': 'pos_sales', 'amount': '40000', 'product_type': 'PMS'})
+        row, = self.blanks()
+        self.assertEqual(row['fact_ids'], [fact['id'] for fact in sent['financial_facts'] if fact['classification'] == 'pos_sales'])
+        self.assertEqual(row['message'], 'Zenith POS (POS sales) was left blank. Enter 0 if there was none. ₦40,000.00 of POS sales was recorded without a line name.')
+
+    def test_credit_and_expense_lines_are_grouped_and_low(self):
+        used = self.line('Ade Farms', 'credit_sales')
+        for name in ('Bola Transport', 'Chidi Foods'): self.line(name, 'credit_sales')
+        for name in ('Diesel for generator', 'Repairs'): self.line(name, 'expense')
+        self.record(self.pos(used), {'classification': 'expense', 'amount': '0'}, none=('pos_sales', 'sales_transfer'))
+        self.assertEqual(len(self.blanks()), 4)
+        self.assertEqual([(item['code'], item['severity'], item['lines']) for item in self.attention()], [
+            ('blank_line', 'low', ['Bola Transport', 'Chidi Foods']), ('blank_line', 'low', ['Diesel for generator', 'Repairs'])])
+
+    def test_none_answer_covers_every_line_in_the_category(self):
+        self.line('GTB transfer', 'sales_transfer'); self.line('Old customer', 'credit_sales')
+        used = self.line('Moniepoint POS')
+        self.record(self.pos(used))
+        self.assertEqual(self.blanks(), [])
+
+    def test_only_lines_in_force_that_day_and_shown_to_the_manager_count(self):
+        used = self.line('Moniepoint POS')
+        self.line('Not yet', since='2026-02-02'); self.line('Retired', active=False); self.line('Repayments', 'repayment')
+        first = self.line('Zenith POS', current=False)
+        # Renamed from the next day: this day keeps the earlier name.
+        self.line('Zenith POS new', since='2026-02-02', key=first.key, supersedes=first)
+        self.record(self.pos(used))
+        self.assertEqual([row['field_name'] for row in self.blanks()], ['Zenith POS'])
+        # A line backdated after submission was never offered to the manager.
+        self.line('Added later')
+        FinancialCalculation.objects.all().delete()
+        self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/')
+        self.assertEqual([row['field_name'] for row in self.blanks()], ['Zenith POS'])
+
+    def test_fact_on_another_version_of_the_same_line_counts_as_recorded(self):
+        first = self.line('Zenith POS')
+        self.record(self.pos(first))
+        version = self.line('Zenith terminal', key=first.key, supersedes=first, current=False)
+        FinancialFieldVersion.objects.filter(pk=version.pk).update(created_at=first.created_at)
+        FinancialCalculation.objects.all().delete()
+        self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/')
+        self.assertEqual(self.blanks(), [])
+
+    def test_older_record_with_an_unanswered_category_is_not_reported_twice(self):
+        self.line('Zenith POS'); self.record({'classification': 'pos_sales', 'amount': '40000', 'product_type': 'PMS'})
+        self.official().financial_facts.filter(classification='pos_sales').delete()
+        FinancialCalculation.objects.all().delete()
+        self.api.post(f'/api/trading-days/{DAY}/financial-reconciliation/')
+        self.assertEqual(len(self.blanks()), 1)
+        self.assertNotIn('blank_line', self.codes()); self.assertIn('incomplete_answer', self.codes())
+
+
+class ZeroAmountTests(FigureCase):
+    def zero_day(self, sale='0', spent='0'):
+        # 100 L x 900 = 90,000 cash; the other rows say nothing beyond their amount.
+        return self.create(DAY, 'financial'), [
+            {'classification': 'gross_cash_sales', 'amount': '90000', 'product_type': 'PMS'},
+            {'classification': 'pos_sales', 'amount': sale}, {'classification': 'expense', 'amount': spent},
+            {'classification': 'actual_remaining_cash', 'amount': '90000'}]
+
+    def test_zero_rows_need_no_fuel_or_payment_method_and_hide_nothing(self):
+        ProductReconciliationSettings.objects.update(calibration_rate=0)  # So 100 L pumped and 100 L gone agree on every measure.
+        self.openings(tank='1000', first='0', second='0')
+        self.pumps_and_tank(tank='900', first='60', second='40', confirmed_none=['deliveries'])
+        rev, facts = self.zero_day()
+        self.send(self.patch(rev, financial_facts=facts, confirmed_none=['sales_transfer', 'credit_sales']))
+        result = self.result()
+        self.assertEqual((result['status'], result['incomplete']), ('available', []))
+        self.assertEqual(result['station']['sales_comparison_level'], 'product')
+        self.money_is(result['products'][0]['pump_shortage'], '0')
+        self.money_is(result['cash']['expected_remaining_cash'], '90000'); self.money_is(result['cash']['cash_discrepancy'], '0')
+        self.assertEqual(self.alerts(), {}); self.assertEqual(self.attention(), [])
+        self.as_owner()
+        metrics = self.api.get('/api/station/reports/periods/', {'start': DAY, 'end': DAY, 'product': 'PMS'}).data['results'][0]['metrics']
+        self.money_is(metrics['sales.pos_sales']['total'], '0')
+
+    def test_anything_above_zero_still_needs_both(self):
+        rev, facts = self.zero_day('0.01', '0.01')
+        rejected = self.send(self.patch(rev, financial_facts=facts, confirmed_none=['sales_transfer', 'credit_sales']), 400)
+        self.assertEqual([(row['code'], row['category']) for row in rejected['missing_answers']], [('product', 'pos_sales'), ('payment_method', 'expense')])

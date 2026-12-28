@@ -11,11 +11,14 @@ from .access import lock_station_for_actor
 from .month_closure import ClosedAccountingMonth, require_open
 from .stages import official_revisions
 from .financial_facts import effective_facts
+from .financial_fields import applicable_fields
 from .price_history import price_changes
 from .submission_answers import NAMES, unanswered_categories
 
 ZERO = Decimal('0')
 SALES = {'gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales'}
+# Classifications whose named lines are checked for a blank.
+NAMED_LINES = ('gross_cash_sales', 'pos_sales', 'sales_transfer', 'credit_sales', 'expense', 'actual_remaining_cash')
 OTHER_CASH_MOVEMENTS = ('repayment', 'deposit', 'owner_drawing', 'imprest')
 
 
@@ -34,6 +37,25 @@ def incomplete_answers(revision, facts, unknown_expenses):
     recorded = {f.classification for f in facts}
     for category in [name for name in ('gross_cash_sales', 'actual_remaining_cash') if name not in recorded] + unanswered_categories(revision):
         found.append(entry('category', category, f'No answer was recorded for {NAMES[category]}.'))
+    return found
+
+
+def blank_lines(station, day, revision, facts):
+    """Named lines the manager was offered and left empty. A prompt to check, never a missing figure."""
+    answered = {f.field_version.key for f in facts if f.field_version_id}
+    # Lines configured after submission were never shown, so they were not left blank.
+    fields = applicable_fields(station, day, as_of=revision.submitted_at).filter(active=True, classification__in=NAMED_LINES)
+    found = []
+    for field in sorted(fields, key=lambda row: (NAMED_LINES.index(row.classification), row.name, row.id)):
+        if field.key in answered or field.classification in revision.confirmed_none:
+            continue
+        name = NAMES[field.classification]
+        unnamed = [f for f in facts if f.classification == field.classification and not f.field_version_id and f.amount]
+        message = f'{field.name} ({name}) was left blank. Enter 0 if there was none.'
+        if unnamed:
+            message += f' ₦{sum((f.amount for f in unnamed), ZERO):,.2f} of {name} was recorded without a line name.'
+        found.append({'code': 'blank_line', 'category': field.classification, 'message': message, 'amount': None,
+                      'fact_ids': [f.id for f in unnamed], 'field_version': field.id, 'field_name': field.name})
     return found
 
 
@@ -212,7 +234,7 @@ def calculate(station, day, op, fin, physical):
                         else 'station' if accounted is not None and unallocated_sales else None)
     other_cash = {kind: sum((a[kind] for a in amounts.values()), ZERO) for kind in OTHER_CASH_MOVEMENTS if kind in fact_types}
     return serial({'status':'available' if complete else 'partial', 'reasons':reasons, 'products':rows,
-      'incomplete':incomplete_answers(fin, included, unknown_expense_methods) if fin else [],
+      'incomplete':incomplete_answers(fin, included, unknown_expense_methods) + blank_lines(station, day, fin, included) if fin else [],
       'price_changes_after_submission':price_comparison(price_changes(station, day), rows, station_net) if fin else [],
       'coverage':{'known':coverage_known, 'physical_complete':physical_complete, 'applicable_products':sorted(source_products)},
       'known_product_subtotals':{key:subtotal(key) for key in ('expected_revenue','pump_revenue','sales_fuel_cost','non_sales_fuel_expense','expected_gross_profit','pump_gross_profit')},

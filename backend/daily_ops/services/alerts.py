@@ -36,6 +36,7 @@ def detected_conditions(station, day):
     physical_kinds={'raw_physical','adjusted_physical','stock_movement','delivery','low_inventory'}
     def add_incomplete(result):
         for gap in result.payload.get('incomplete',[]):
+            if gap['code']=='blank_line': continue  # A prompt in the daily summary, not a condition to alert on.
             add('incomplete',gap['category'] if gap['code']=='category' else gap['code'],result_id=result.id,answer=gap['code'],
                 category=gap['category'],message=gap['message'],amount=gap['amount'],fact_ids=gap['fact_ids'])
     if physical:

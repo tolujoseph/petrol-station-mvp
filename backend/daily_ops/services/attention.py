@@ -11,10 +11,12 @@ from .physical import raw_basis_applies
 from .price_history import manager_price_changes
 from .recalculation_obligations import explain
 from .stage_deadlines import LAGOS
+from .submission_answers import NAMES
 
 FUELS = {'PMS': 'petrol (PMS)', 'AGO': 'diesel (AGO)'}
 RECORDS = {'operational': 'pump and tank record', 'financial': 'sales and cash record'}
 CALCULATIONS = {'physical': 'fuel check', 'financial': 'sales and cash check'}
+GROUPED_LINES = ('credit_sales', 'expense')
 SEVERITIES = ('high', 'medium', 'low')
 # Causes that already have their own line in the summary.
 EXPLAINED_ELSEWHERE = ('submission is missing', 'physical calculation is missing', 'Physical product coverage',
@@ -113,6 +115,7 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
 
     for result in (physical, financial):
         for gap in (result.payload.get('incomplete', []) if result else []):
+            if gap['code'] == 'blank_line': continue
             amount = gap.get('amount')
             subject = gap.get('category') if gap['code'] == 'category' else gap['code']
             add('incomplete_answer', 'medium', gap['message'] + (f' Amount: {naira(amount)}.' if amount is not None else ''),
@@ -141,11 +144,29 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
     unsettled = any(stages[stage]['state'] != 'submitted' for stage in RECORDS) or not physical or not financial
     if not items and (unsettled or physical.status != 'available' or financial.status != 'available'):
         add('records_incomplete', 'medium', 'The records or results for this day are not complete.')
-    # Added last: a permitted price change does not explain an incomplete day.
+    # Added last: a blank line or a permitted price change does not explain an incomplete day.
+    if financial and not product:
+        blank_line_findings(add, financial.payload)
     for change in context['manager_prices'].get(day, []):
         if not product or change['product'] == product:
             manager_price(add, change)
     return sorted(items, key=lambda item: SEVERITIES.index(item['severity']))
+
+
+def blank_line_findings(add, payload):
+    """One entry per blank cash, POS or transfer line; credit and expense lines, usually blank, share one each."""
+    gaps = payload.get('incomplete', [])
+    # A category with no answer at all already has its own entry.
+    unanswered = {gap['category'] for gap in gaps if gap['code'] == 'category'}
+    grouped = defaultdict(list)
+    for gap in gaps:
+        if gap['code'] != 'blank_line' or gap['category'] in unanswered: continue
+        if gap['category'] in GROUPED_LINES:
+            grouped[gap['category']].append(gap['field_name'])
+        else:
+            add('blank_line', 'medium', gap['message'], category=gap['category'], lines=[gap['field_name']])
+    for category, names in grouped.items():
+        add('blank_line', 'low', f"Left blank under {NAMES[category]}: {', '.join(names)}.", category=category, lines=names)
 
 
 def fuel_findings(add, payload, tanks, product):

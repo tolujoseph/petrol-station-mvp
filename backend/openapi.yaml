@@ -329,8 +329,8 @@ components:
         product_type: {type: string, enum: [PMS, AGO, '']}
         product_unknown:
           type: boolean
-          description: The manager was asked and does not know the fuel. Not valid together with product_type.
-        payment_method: {type: string, maxLength: 40, description: 'Required for an expense at submission; unknown means Not sure.'}
+          description: The manager was asked and does not know the fuel. Not valid together with product_type. An amount of exactly 0 needs neither.
+        payment_method: {type: string, maxLength: 40, description: 'Required at submission for an expense above 0; unknown means Not sure.'}
     StageRevision:
       type: object
       properties:
@@ -392,7 +392,7 @@ components:
         code:
           type: string
           enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
-                 calculation_partial, calculation_outdated, incomplete_answer, fuel_shortage, fuel_excess, delivery_shortage,
+                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, delivery_shortage,
                  delivery_excess, delivery_date, sales_shortfall, sales_excess, negative_expected_cash,
                  cash_shortfall, cash_excess, price_change, price_set_by_manager, correction_waiting, records_incomplete]
         severity: {type: string, enum: [high, medium, low]}
@@ -405,6 +405,7 @@ components:
         revision: {type: integer}
         answer: {type: string}
         category: {type: string}
+        lines: {type: array, items: {type: string}, description: Names of the blank lines.}
         level: {type: string, enum: [station]}
         net: {type: boolean}
         alert_id: {type: integer}

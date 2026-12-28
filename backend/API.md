@@ -262,7 +262,7 @@ calendar date. Submissions after that instant are accepted and returned as late.
 * `POST /api/stage-revisions/42/submit/` takes `{"expected_version":2}`.
   Each `gross_cash_sales`, `pos_sales`, `sales_transfer` and `credit_sales` fact
   needs a fuel or `product_unknown`; each `expense` needs a `payment_method`, where
-  `unknown` means Not sure. `deliveries` (operational) and `pos_sales`,
+  `unknown` means Not sure. A row of exactly 0 needs neither. `deliveries` (operational) and `pos_sales`,
   `sales_transfer`, `credit_sales` and `expense` (financial) each need a row or a
   `confirmed_none` entry. A zero row is an answer. Otherwise the response is 400
   and the draft stays saved:
@@ -555,8 +555,15 @@ and `cash.expected_bank_deposit` is then null, never a negative obligation.
 imprest, which are not sales and are not in expected cash.
 
 `incomplete` lists what the record leaves unknown as `{code, category, message,
-amount, fact_ids}`, with `code` `product`, `payment_method` or `category`. If any
-sale has no known fuel, no product comparison is made; `station.sales_comparison_level` is
+amount, fact_ids}`, with `code` `product`, `payment_method`, `category` or
+`blank_line`. A `blank_line` entry names an active field, in force for the trading
+date and configured when the record was submitted, that has no effective fact while its
+category is not in `confirmed_none`. It adds `field_version` and `field_name`; `amount`
+is null and `fact_ids` lists amounts in the category recorded without a line name.
+It covers cash, POS, transfer and credit sales, expenses and counted cash. An
+explicit 0 clears it. It raises no alert and never changes `status` or a figure.
+
+If any sale above zero has no known fuel, no product comparison is made; `station.sales_comparison_level` is
 `station` instead of `product`, and `station.pump_net_discrepancy` compares all
 recorded sales with all pump sales. `station.expected_net_discrepancy` and
 `station.pump_net_discrepancy` net every fuel, so an excess can hide a shortage.
@@ -784,7 +791,7 @@ Each day has `attention`, an ordered list (high, medium, low severity) of
 `stage`, `revision`, `answer`, `category`, `level`, `net` and `alert_id`. Amounts
 are positive decimal strings; the code gives the direction. Codes are
 `overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
-`calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`,
+`calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`, `blank_line`,
 `fuel_shortage`, `fuel_excess`, `delivery_shortage`, `delivery_excess`,
 `delivery_date`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
 `cash_shortfall`, `cash_excess`, `price_change`, `price_set_by_manager`, `correction_waiting` and
@@ -795,7 +802,11 @@ information only (low severity, no alert): a manager set or changed the selling
 price effective on that day before its first financial submission. It adds
 `old_price` (absent when there was none), `new_price`, `changed_by` and `changed_at`.
 There is one entry per change; saving the same amount is not listed, and later
-changes appear only as `price_change`. Comparisons with the
+changes appear only as `price_change`. `blank_line` has `category` and `lines` (names):
+one medium entry per blank cash, POS, transfer or counted-cash line, and one low entry
+each for all blank credit customers and all blank expense lines. A category with no
+answer at all is reported only as `incomplete_answer`, and `product` views omit blank
+lines. Comparisons with the
 tank-based sales estimate and calibration are not repeated here; they remain in
 the results and alerts.
 
