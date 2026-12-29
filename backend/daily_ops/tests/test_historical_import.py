@@ -327,7 +327,8 @@ class HistoricalProjectionTests(TestCase):
         from unittest.mock import patch
         from django.core.management import call_command, CommandError
 
-        with self.settings(DEBUG=True), patch.dict('os.environ', {'HISTORICAL_LOCAL_DATABASE': connection.settings_dict['NAME']}):
+        with self.settings(DEBUG=True), patch.dict('os.environ', {'HISTORICAL_LOCAL_DATABASE': connection.settings_dict['NAME']}), \
+                patch.dict(connection.settings_dict, {'HOST': '/local-socket'}):
             for start, end in [('2026-09-02', '2026-09-01'), ('invalid', '2026-09-01'), ('2024-01-01', '2026-09-01')]:
                 with self.assertRaisesMessage(CommandError, 'Select a valid date interval'):
                     call_command('import_historical', '--station', '1', '--organisation', '1', '--operator', '1',
@@ -400,7 +401,8 @@ class HistoricalProjectionTests(TestCase):
             (['--station=invalid', '--operator=9'], None, 9, digest),
             (['--station=7', '--operator=invalid'], 7, None, digest),
         ]
-        with self.settings(DEBUG=True), patch.dict('os.environ', {'HISTORICAL_LOCAL_DATABASE': connection.settings_dict['NAME']}):
+        with self.settings(DEBUG=True), patch.dict('os.environ', {'HISTORICAL_LOCAL_DATABASE': connection.settings_dict['NAME']}), \
+                patch.dict(connection.settings_dict, {'HOST': '/local-socket'}):
             for args, _, _, _ in cases:
                 with self.assertRaises(CommandError):
                     call_command('import_historical', '--organisation=1', f'--apply={digest}', *args, 'test.xlsx')
