@@ -173,8 +173,6 @@ def day_attention(day, stages, revisions, physical, financial, context, product=
     for row in context['movements'].get(revisions['operational'].id if revisions.get('operational') else None, []):
         if not product or row.tank.product_type == product:
             fuel_movement(add, row, *prices.get(row.tank.product_type, (None, None)))
-    if physical:
-        capacity_missing(add, physical.payload, context['tanks'], product)
     for change in context['carried_prices'].get(day, []):
         if any(revisions.values()) and (not product or change['product'] == product):
             carried_price(add, change)
@@ -375,13 +373,6 @@ def fuel_findings(add, payload, tanks, product):
         if item.get('attribution_valid') is False:
             add('delivery_date', 'medium', f"{label}: a delivery is dated {item.get('delivery_date')}, not this trading day.",
                 alert, product=fuel, tank=item.get('tank'))
-
-
-def capacity_missing(add, payload, tanks, product):
-    for tank in payload.get('tank_groups', []):
-        if tank.get('capacity_known') is False and (not product or tank.get('product') == product):
-            add('tank_capacity_missing', 'low', f"{tanks.get(tank['tank'], 'Tank')}: no capacity is recorded for this tank, so an impossible tank reading or delivery cannot be caught. "
-                'Please record it.', product=tank.get('product'), tank=tank['tank'])
 
 
 def money_findings(add, payload, product):

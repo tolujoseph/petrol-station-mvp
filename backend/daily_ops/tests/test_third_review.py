@@ -309,7 +309,7 @@ class TruthTests(ThirdReviewCase):
         result = financial.calculate(self.station, day, op, self.fin, PhysicalCalculation(station=self.station, trading_date=day, revision=op, payload=fuel))
         entries, names = [], {tank.id: tank.label for tank, _ in self.tanks}
         def add(code, severity, message, alert=None, **values): entries.append({'code': code, 'severity': severity, 'message': message, **values})
-        attention.fuel_findings(add, fuel, names, None); attention.capacity_missing(add, fuel, names, None); attention.money_findings(add, result, None)
+        attention.fuel_findings(add, fuel, names, None); attention.money_findings(add, result, None)
 
         blind_fuels = {product_of[pk] for pk in blind}
         for item in entries:
@@ -341,9 +341,7 @@ class TruthTests(ThirdReviewCase):
                 self.assertLessEqual(Decimal(row['raw_shortages']), sum(item['missing'] for pk, item in truth.items() if product_of[pk] == row['product']))
         high = [item for item in entries if item['severity'] == 'high']
         for pk, row in truth.items():
-            if pk in unknown:
-                self.assertEqual([item['severity'] for item in entries if item['code'] == 'tank_capacity_missing' and item['tank'] == pk], ['low'])
-                continue
+            if pk in unknown: continue
             for name, value in row['impossible'].items():
                 seen[name] = seen.get(name, 0) + 1
                 code = 'movement_exceeds_fuel' if name == 'meter' else 'reading_above_capacity'
@@ -424,10 +422,10 @@ class ImpossibleInputTests(ImpossibleInputCase):
         named, = self.found('reading_above_capacity'); self.money_is(named['litres'], '100000'); self.assertEqual(named['reading'], 'delivery')
         self.money_is(self.physical()['tank_groups'][0]['raw_difference'], '0')
 
-    def test_missing_capacity_is_told_once_per_tank(self):
+    def test_a_tank_needs_no_size(self):
+        # Yesterday's reading against today's is enough; the size is optional.
         self.small(tank='500', sold='500'); self.cash_only('450000', '450000')
-        item, = self.attention(); self.assertEqual((item['code'], item['severity'], item['tank']), ('tank_capacity_missing', 'low', self.tank.id))
-        self.capacity(); self.recalculate(); self.assertEqual(self.attention(), [])
+        self.assertEqual(self.attention(), [])
 
 
 class ExportTests(ImpossibleInputCase):
