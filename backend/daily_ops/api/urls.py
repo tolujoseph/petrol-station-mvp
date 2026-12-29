@@ -2,6 +2,7 @@
 from django.urls import path
 from .session import LoginView, LogoutView
 from .access_admin import OrganizationsView, AttachStationView, StationAccessView, OrganizationMemberDeactivateView, OrganizationStateView
+from .control import ActivityView, OwnPasswordView, PeopleView, PersonView, SetupView, StartView
 from .security import SecurityEventsView, PlatformSecurityEventsView, SecurityMonitoringView
 from .alerts import AlertListView, AlertReviewView, NotificationRecipientView, NotificationOutboxView
 from .month_closure import MonthClosureView
@@ -51,6 +52,12 @@ urlpatterns = [
     path('station/security-events/', SecurityEventsView.as_view()),
     path('security/events/', PlatformSecurityEventsView.as_view()),
     path('security/monitor/', SecurityMonitoringView.as_view()),
+    path('auth/password/', OwnPasswordView.as_view()),
+    path('station/setup/', SetupView.as_view()),
+    path('station/start/', StartView.as_view()),
+    path('station/activity/', ActivityView.as_view()),
+    path('station/people/', PeopleView.as_view()),
+    path('station/people/<int:user_id>/', PersonView.as_view()),
     path('auth/stations/', AuthorizedStationsView.as_view()),
     path('station/exports/business-audit/', AuditExportView.as_view()),
     path('station/exports/period-report/', PeriodReportExportView.as_view()),

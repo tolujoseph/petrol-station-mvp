@@ -893,7 +893,7 @@ Each day has `attention`, an ordered list (high, medium, low severity) of
 are positive decimal strings; the code gives the direction. Codes are
 `overdue_record`, `missing_record`, `record_needs_review`, `calculation_failed`,
 `calculation_pending`, `calculation_partial`, `calculation_outdated`, `incomplete_answer`, `blank_line`,
-`fuel_shortage`, `fuel_excess`, `reading_above_capacity`, `tank_capacity_missing`, `tank_rise`, `fuel_movement`, `new_credit`, `delivery_shortage`, `delivery_excess`,
+`fuel_shortage`, `fuel_excess`, `reading_above_capacity`, `tank_rise`, `fuel_movement`, `new_credit`, `delivery_shortage`, `delivery_excess`,
 `delivery_date`, `delivery_tank_not_in_use`, `movement_exceeds_fuel`, `repayment`, `expenses`, `sales_shortfall`, `sales_excess`, `negative_expected_cash`,
 `cash_shortfall`, `cash_excess`, `price_change`, `price_set_by_manager`, `correction_waiting` and
 `records_incomplete`. Messages come from saved results. A sales finding with
@@ -926,8 +926,8 @@ have held, without `tank` only for pumps that have no tank mapping. `reading_abo
 `fuel_excess` add `booked_elsewhere` (`tank`, `litres`, `kind`: `movement` or `delivery`) for
 entries of that fuel on a tank not in use. `reading_impossible: true` on any finding means its
 figure rests on a reading or delivery that is not possible and cannot be relied on; a high
-entry names that reading. `tank_capacity_missing` (low, `tank`) is given once per tank whose
-capacity is unknown, because impossible tank readings and deliveries cannot be caught there. `tank_rise` (high) is a tank holding more than its opening and recorded
+entry names that reading. A tank's capacity is optional: without it, impossible tank readings and
+deliveries cannot be caught there, and no finding asks for it. `tank_rise` (high) is a tank holding more than its opening and recorded
 deliveries allow. A finding with `at_least: true` is the least shortage that remains
 however the uncertain amounts turn out, never an exact figure, with the readings assumed right. Comparisons with the
 tank-based sales estimate and calibration are not repeated here; they remain in
@@ -1170,3 +1170,22 @@ Legacy values are never allocated to individual products. Unified PDF and XLSX
 reports use separate source-series columns. Historical flat exports distinguish
 strict arithmetic, verified formula inputs (including derivation terms) and the
 assumptions used for workbook scenarios.
+
+## Owner controls
+
+Only the station's owner can use these. Managers and reviewers get 404. None needs an organisation.
+
+- `GET /api/station/setup/`: what is set up and what is missing (`start_date`, counts, `pumps_without_tank`,
+  `pumps_without_nozzle`, `tanks_without_size`, each fuel's current prices, active `managers`). A pump counts
+  as joined to a tank only through a current dated mapping, the one the calculations use.
+- `GET /api/station/start/?date=`: every nozzle and tank in use that day with any opening already known.
+  `POST` with `{date, readings: [{nozzle | tank, reading}]}` saves the openings and the start date together,
+  or nothing. It works once, for a date no later than tomorrow with no record started on or after it.
+  A missing reading is refused; an explicit `0` is a reading.
+- `GET /api/station/activity/?start=&end=&person=&kind=&page=`: who did what, newest first, 50 a page. The default is
+  the last 30 days and the longest is 92. Kinds are `record`, `price`, `money`, `setup`, `people` and `signin`. It is read from the
+  stored records and the security log; nothing is written for it.
+- `GET /api/station/people/`, `POST` with `{username, name, role, password}`: `role` is `manager` or `supervisor`.
+- `POST /api/station/people/{id}/` with `{action: password | off | on, password?}`: a new password and switching off
+  end that person's sessions. Owners, and people who also work elsewhere, cannot be changed here.
+- `POST /api/auth/password/` with `{current, password}`: anyone's own password. Their other sessions end.

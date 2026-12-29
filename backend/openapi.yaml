@@ -241,6 +241,108 @@ paths:
         '409': {description: Evidence is unavailable or the accounting month is closed}
         '503':
           $ref: '#/components/responses/AuditUnavailable'
+  /station/setup/:
+    get:
+      summary: Owner sees what is set up and what is missing
+      responses:
+        '200': {description: Start date, equipment, prices and managers}
+        '404': {description: Not this station's owner}
+  /station/start/:
+    get:
+      summary: Owner sees the first readings needed for a date
+      parameters:
+        - {name: date, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        '200': {description: Each nozzle and tank in use with any known opening}
+    post:
+      summary: Owner saves every first reading and starts daily records, once
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [date, readings]
+              properties:
+                date: {type: string, format: date}
+                readings:
+                  type: array
+                  items:
+                    type: object
+                    required: [reading]
+                    properties:
+                      nozzle: {type: integer}
+                      tank: {type: integer}
+                      reading: {type: string}
+      responses:
+        '201': {description: Daily records have started}
+        '400': {description: A reading is missing or the date cannot be used. Nothing was saved}
+  /station/activity/:
+    get:
+      summary: Owner sees who did what, newest first
+      parameters:
+        - {name: start, in: query, schema: {type: string, format: date}}
+        - {name: end, in: query, schema: {type: string, format: date}}
+        - {name: person, in: query, schema: {type: integer}}
+        - {name: kind, in: query, schema: {type: string, enum: [record, price, money, setup, people, signin]}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1}}
+      responses:
+        '200': {description: A page of 50 events}
+  /station/people/:
+    get:
+      summary: Owner lists the people of the station
+      responses:
+        '200': {description: Each person with their role, last sign-in and last record}
+    post:
+      summary: Owner adds a manager or reviewer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, role, password]
+              properties:
+                username: {type: string}
+                name: {type: string}
+                role: {type: string, enum: [manager, supervisor]}
+                password: {type: string, writeOnly: true}
+      responses:
+        '201': {description: The new person}
+        '400': {description: The username is taken or the password is weak}
+  /station/people/{person_id}/:
+    post:
+      summary: Owner sets a new password, or switches a person off or on
+      parameters:
+        - {name: person_id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {type: string, enum: [password, 'off', 'on']}
+                password: {type: string, writeOnly: true}
+      responses:
+        '200': {description: The person as they now are}
+  /auth/password/:
+    post:
+      summary: Anyone changes their own password; their other sessions end
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current, password]
+              properties:
+                current: {type: string, writeOnly: true}
+                password: {type: string, writeOnly: true}
+      responses:
+        '200': {description: Changed}
+        '400': {description: The present password is wrong or the new one is weak}
   /station/openings/{opening_id}/withdraw/:
     post:
       summary: Owner withdraws a meter replacement; repeating changes nothing
@@ -450,7 +552,7 @@ components:
         code:
           type: string
           enum: [overdue_record, missing_record, record_needs_review, calculation_failed, calculation_pending,
-                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, reading_above_capacity, tank_capacity_missing, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
+                 calculation_partial, calculation_outdated, incomplete_answer, blank_line, fuel_shortage, fuel_excess, reading_above_capacity, tank_rise, fuel_movement, movement_exceeds_fuel, new_credit, repayment, expenses, delivery_shortage,
                  delivery_excess, delivery_date, delivery_tank_not_in_use, sales_shortfall, sales_excess, negative_expected_cash,
                  cash_shortfall, cash_excess, price_change, price_set_by_manager, correction_waiting, records_incomplete]
         severity: {type: string, enum: [high, medium, low]}

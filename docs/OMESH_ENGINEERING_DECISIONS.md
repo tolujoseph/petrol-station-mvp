@@ -82,3 +82,13 @@ Answers to the open questions above. They replace the parts of D10 and questions
 - Tank-based estimates raise alerts.
 
 Still needs the owner: first setup of pumps, tanks and verified openings, and passing one manager's unfinished draft to another.
+
+## D14. The owner runs the station without a developer
+The owner can start daily records, add managers and reviewers, reset their passwords, switch them off and read an activity log. These work at a station with no organisation. An owner cannot create or change another owner, or change someone who also works for another business. The log is read from the records and the security log already kept, so it adds no second history that could disagree. The home page asks for an action only while something is open: a difference with a remark is no longer asked for, but stays under Problems.
+
+## D15. Station answers of 29 December 2026
+- Tank sizes are optional and nobody is asked for them. A tank is checked from yesterday's reading, today's reading, deliveries and what the pumps show. The `tank_capacity_missing` note is gone. Without a size, a number above what the tank can hold is not caught.
+- The owner adds and removes payment lines. A removed line stays on the days that used it.
+- Prices are set by the owner or the manager with the first readings. The owner is asked once for a price that is missing or older than 30 days before the first day.
+- The recorded pump-to-tank links are correct.
+- Daily records start fresh, not back-dated: a past start would need the exact readings of that past morning.
